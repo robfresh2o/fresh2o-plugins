@@ -139,6 +139,21 @@ const RECOMMENDED = /\s*(\*\*|__|\*|_)?\(recommended\)\1?\s*/i
  */
 const ENDS_QUESTION = /\?[*_`)"']*(\s|$)/
 
+/**
+ * Steps to follow under a line that asks something ("Is anyone on the list who shouldn't be?"), which are
+ * not its answers: the first starts as an instruction for an app does, and so does another. A question that
+ * offers something ("Which…", "Shall I…") has answers under it whatever they start with, and so has
+ * one with a recommendation.
+ */
+const FIRST_STEP = /^[*_"'`]*(go to|open|click|tap|press)\b/i
+const LATER_STEP = /^[*_"'`]*(click|tap|press|type|select|scroll|paste|look|check|find|choose|enter)\b/i
+const OFFERS = /\b(which|what|how|should|shall|would|want|prefer)\b/i
+
+function areSteps(question: string, lines: string[]): boolean {
+  const [first = '', ...rest] = lines
+  return !OFFERS.test(question) && !lines.some(line => /\(recommended/i.test(line)) && FIRST_STEP.test(first) && rest.some(line => LATER_STEP.test(line))
+}
+
 /** A question put about each line of a list, whose lines are therefore not its answers. */
 const ABOUT_EACH = /\b(each|any|all) of (these|those|them|the)\b|\bfor each\b/i
 
@@ -151,6 +166,11 @@ const LONGEST_LABEL = 40
 /** Whether the decision's buttons carry numbers, its choices listed as text above them. */
 export function isNumbered(item: Item): boolean {
   return item.choices.some(choice => choice.label.length > LONGEST_LABEL)
+}
+
+/** Whether an item asks something. Steps can come under a question, which takes an answer in words as well as Done. */
+export function isAsking(item: Item): boolean {
+  return ENDS_QUESTION.test(item.question)
 }
 
 const indentOf = (line: string) => (/^\s*/.exec(line)?.[0] ?? '').length
@@ -198,6 +218,7 @@ function itemOf(block: string[]): Item {
   // steps, whatever it asked on the way. A "?" in a URL does not count.
   const isQuestion = ENDS_QUESTION.test(question) && !question.replace(/[*_`\s]+$/, '').endsWith(':')
   if (!isQuestion) return plain
+  if (areSteps(question, list.filter(isChoice).map(line => CHOICE.exec(line)?.[2] ?? ''))) return { ...plain, kind: 'action' }
   const choices = list.filter(isChoice).map(line => {
     // The reply carries the choice as written, so code and links reach Claude intact. A button
     // draws plain text, so its face loses the backticks around code, the bold and a link's
@@ -279,13 +300,45 @@ function plainly(text: string): string {
 
 /**
  * An item in a few plain words, for where there is little room: no markup, no code block, and where a
- * question comes with a lot of context, only the sentences that ask it.
+ * question comes with a lot of context, how it opens and then the sentences that ask it. The opening says
+ * what it is about, without which "Which should it say?" means nothing. It gives way to the question where
+ * there are only so many lines of so many columns.
  */
-export function briefly(item: Item): string {
+export function briefly(item: Item, columns = Infinity, lines = 1): string {
   const text = plainly(item.question.replace(/\s*(`{3,}|~{3,}).*$/, ''))
-  if (text.length <= LONGEST_QUESTION) return text
-  const asking = text.split(/(?<=[.!?]["')]*)\s+/).filter(sentence => ENDS_QUESTION.test(sentence))
-  return asking.length > 0 ? `… ${asking.join(' ')}` : text
+  const isFitting = (one: string) => one.length <= LONGEST_QUESTION && linesOf(one, columns) <= lines
+  if (isFitting(text)) return text
+  const sentences = text.split(/(?<=[.!?]["')]*)\s+/)
+  const first = sentences.findIndex(sentence => ENDS_QUESTION.test(sentence))
+  if (first === -1) return text
+  const asking = sentences.filter(sentence => ENDS_QUESTION.test(sentence)).join(' ')
+  // As many of the sentences ahead of it as fit, or as many words of the first.
+  const context = sentences.slice(0, first)
+  const words = (context[0] ?? '').split(' ')
+  const openings = [...context.map((_, i) => context.slice(0, context.length - i)), ...words.slice(1).map((_, i) => words.slice(0, words.length - 1 - i))]
+  const opening = openings.map(parts => `${parts.join(' ')} … ${asking}`).find(isFitting)
+  return opening ?? asking
+}
+
+/**
+ * The lines of a list under an item that isn't a decision, such as the steps of something to do, in plain
+ * words. A step wrapped onto another line is one, and what is nested under it is left out.
+ */
+export function listIn(item: Item): string[] {
+  if (item.kind === 'decision' || /^\s*(`{3,}|~{3,})/m.test(item.text)) return []
+  const isListed = (line: string) => /^\s*([-*+]|\d+[.)])\s/.test(line)
+  const lines = item.text.split('\n').slice(1)
+  const indent = Math.min(...lines.filter(isListed).map(indentOf))
+  const list: string[] = []
+  let isRunningOn = false
+  for (const line of lines) {
+    if (isListed(line)) {
+      isRunningOn = indentOf(line) === indent
+      if (isRunningOn) list.push(line.trim().replace(TOP_BULLET, '• '))
+    } else if (line.trim() === '') isRunningOn = false
+    else if (isRunningOn) list.push(`${list.pop()} ${line.trim()}`)
+  }
+  return list.map(plainly)
 }
 
 /** A choice on a line of its own, where long choices are listed beside numbered buttons. */
@@ -315,7 +368,7 @@ function linesOf(text: string, columns: number): number {
  */
 export function isCut(intro: string, item: Item, columns: number, lines: number): boolean {
   const whole = item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, '')
-  const brief = briefly(item)
+  const brief = briefly(item, columns, lines)
   const isChoiceCut = isNumbered(item) && item.choices.some(choice => choiceLine(choice).length > columns)
   const hasLink = /\]\([^)]*\)/.test([whole, ...item.choices.map(choice => choice.answer)].join(' '))
   return intro !== '' || brief !== plainly(whole) || hasLink || linesOf(brief, columns) > lines || item.note !== '' || isChoiceCut

@@ -744,14 +744,14 @@ describe('above the prompt', () => {
   })
 
   for (const [length, isCut] of [[240, false], [241, true]] as const) {
-    test(`a question of ${length} characters is ${isCut ? 'cut to the sentences that ask' : 'drawn whole'}`, async ($, on) => {
+    test(`a question of ${length} characters is ${isCut ? 'cut to how it opens and what it asks' : 'drawn whole'}`, async ($, on) => {
       const { reply } = engine(on)
       const asks = 'Shall I ship `it`? See [the plan](https://example.com/a?b=c). **Now** or later?'
       const plain = 'Shall I ship it? See the plan. Now or later?'
-      const context = `${'x'.repeat(length - plain.length - 2)}. `
+      const context = `It is late. ${'x'.repeat(length - plain.length - 14)}. `
       await reply($, `**Needs you**\n- ${context}${asks}\n  1. Now\n  2. Later`)
       await reply($, 'CI is green.')
-      expect(await words(await band($))).toContain(isCut ? '… Shall I ship it? Now or later?' : context + plain)
+      expect(await words(await band($, 'desktop', { bodyColumns: 400 }))).toContain(isCut ? `${context}… Shall I ship it? Now or later?` : context + plain)
     })
   }
 
@@ -782,13 +782,14 @@ describe('above the prompt', () => {
     const context = 'The build is slow because of the cache. '.repeat(8)
     await reply($, `**Needs you**\n- ${context}Shall I clear it?\n  1. Yes\n  2. No\n\n  It takes a minute.\n- And the logs?\n  1. Yes\n  2. No`)
     await reply($, 'CI is green.')
-    const ui = await band($)
+    const ui = await band($, 'desktop', { bodyColumns: 120 })
     const markdown = async () => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
-    expect(await words(ui)).toContain('… Shall I clear it?')
+    const cut = `${'The build is slow because of the cache. '.repeat(5)}… Shall I clear it?`
+    expect(await words(ui)).toContain(cut)
     expect(await markdown()).toEqual([])
     await pressAbove(ui, 'More')
     expect(await markdown()).toEqual([`- ${context}Shall I clear it?`, 'It takes a minute.'])
-    expect(await words(ui)).not.toContain('… Shall I clear it?')
+    expect(await words(ui)).not.toContain(cut)
     await pressAbove(ui, 'Less')
     expect(await markdown()).toEqual([])
     await pressAbove(ui, 'More')
@@ -918,6 +919,7 @@ describe('the closing line', () => {
     expect(sections.map((s: any) => s.id)).toEqual(['intro', 'needs-you:closer'])
     expect(sections[1]?.text).toContain('\nOver to you?\n')
     expect(sections[1]?.text).toContain('repeat it and its choices word for word')
+    expect(sections[1]?.text).toContain('put steps to follow under a line that says what to do')
   })
 
   test('is hidden from a reply with a section, whose box still opens', async ($, on) => {
