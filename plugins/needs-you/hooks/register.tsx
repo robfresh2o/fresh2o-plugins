@@ -7,9 +7,9 @@
  * timeline while the ask is open and standing still after.
  *
  * Each thing in the section is one item, answered on its own: a decision has a button per choice, an
- * action has Done, and any question can be asked about before it is answered. One answer to a box
- * goes at once. Where a box holds several decisions the picks collect, and send together, some
- * now and the rest later, or along with a message Rob types.
+ * action has Done, and any question can be asked about before it is answered. The answer to
+ * the only decision open goes at once. Where several are open the picks collect, and send together,
+ * some now and the rest later, or along with a message Rob types.
  *
  * An ask stays open until Rob answers, dismisses it or types a message of his own, or Claude
  * asks the same thing again. Open asks are kept with the conversation, so they are still open when
@@ -507,7 +507,9 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
         if (asks.open.some(one => one.section === section)) return null
         const shut = asks.closed.find(one => one.section === section)
         const fresh = { section, done: [], sending: [], picks: {}, explaining: [] }
-        return { ...asks, open: [...asks.open, shut ?? fresh], closed: asks.closed.filter(one => one !== shut) }
+        const back = shut ?? fresh
+        const reopened = { ...asks, open: [...asks.open, back], closed: asks.closed.filter(one => one !== shut), isFolded: false }
+        return turnTo(reopened, { section, item: openItems(back)[0] ?? 0, isFull: false })
       })
     return (
       <Box flexDirection="column">

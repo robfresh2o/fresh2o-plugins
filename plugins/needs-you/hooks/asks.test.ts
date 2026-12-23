@@ -852,6 +852,15 @@ describe('above the prompt', () => {
     })
   }
 
+  test('the folded line counts what is still open', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, THREE)
+    await pressAbove(await band($), 'Dismiss')
+    const ui = await band($)
+    await ui.press({ key: 'fold' })
+    expect(await words(ui)).toEqual(['Needs you', '2 things'])
+  })
+
   test('stays out of the way of a survey and of an agent transcript', async ($, on) => {
     const { reply } = engine(on)
     await reply($, APPLES)
@@ -1049,6 +1058,19 @@ describe('reopening', () => {
     await (await message($, THREE)).press({ key: 'reopen' })
     const above = await band($)
     expect(await labels(above)).toEqual(['Back', 'Next', 'Hide', 'main', 'release', 'Something else', 'Explain', 'Dismiss'])
+  })
+
+  test('from the reply turns to what it opened, and unfolds', async ($, on) => {
+    const { reply, say } = engine(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-0' })
+    await ui.press({ key: 'send' })
+    await say($, 'hold on')
+    await (await message($, FENCE)).press({ key: 'reopen' })
+    await (await band($)).press({ key: 'fold' })
+    await (await message($, THREE, 'desktop')).press({ key: 'reopen' })
+    expect((await (await band($)).findAll({ type: 'Text' })).map((one: any) => one.text)).toContain('Which branch does it land on?')
   })
 
   test('two quick presses open one box', async ($, on) => {

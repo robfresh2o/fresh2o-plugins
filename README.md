@@ -32,11 +32,11 @@ When Claude needs something from you, such as a decision, an approval or a comma
 - **Something else** puts the question in the prompt box for you to answer in words. **Explain** asks Claude to say more and leaves the question open.
 - Something for you to do gets a **Done** button.
 
-If the section holds one question, a press sends your answer. If it holds several, your presses collect: send the ones you have made and come back to the rest, or type a message and they go with it. **Accept all recommended** answers every question with choices at once.
+If one question is open, a press sends your answer. If several are, from this reply or earlier ones, your presses collect: send the ones you have made and come back to the rest, or type a message and they go with it. **Accept all recommended** answers every question with choices at once.
 
 **Staying open.** An ask stays open until you answer it, dismiss it or type a message of your own. A background task, another session or the desktop app's pull request monitor doesn't close it, and a new ask only replaces it when the question and its choices are worded the same. The plugin asks Claude to repeat an open question that way. If it words one differently you get a second box, which you can dismiss. Up to eight replies' asks are kept, and after that the oldest goes. If your message closed something you still wanted, press **Reopen**. Open asks are saved with the conversation, so they are still there when you resume it.
 
-**Above the prompt.** Open questions show one at a time, so there is nothing to scroll. A press picks an answer and goes on to the next question without one. **Back** and **Next** turn between them. A question that comes with a lot of context is cut to what it asks, and **More** shows all of it. **Dismiss** takes away the question shown, and **Hide** folds them all to one line.
+**Above the prompt.** Open questions show one at a time, so there is rarely anything to scroll. A press picks an answer and goes on to the next question without one. **Back** and **Next** turn between them. A question that comes with a lot of context is cut to what it asks, and **More** shows all of it. **Dismiss** takes away the question shown, and **Hide** folds them all to one line.
 
 **In the reply.** While a section is open, the reply holds one line in its place. Once it is settled the section is back in full, with **Reopen** under it. In VS Code and the mobile apps the reply keeps the whole box and its buttons, since the rows above the prompt may be out of sight there. **Dismiss** in that box takes away all of it.
 
