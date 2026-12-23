@@ -20,6 +20,11 @@ export type Asks = {
   closed: Ask[]
   /** Whether the asks above the prompt are folded to one line. */
   isFolded: boolean
+  /**
+   * The question he has turned to above the prompt, and whether he has asked for all of it. Without
+   * one, the first with no pick shows.
+   */
+  at?: { section: string; item: number; isFull: boolean }
 }
 
 declare module 'claude-code' {

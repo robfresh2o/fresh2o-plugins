@@ -22,15 +22,18 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, isOpen, live, move, openItems, picksIn, withAsk, withMessage } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, isOpen, live, move, openItems, picksIn, recommendedIn, withAsk, withMessage } from './asks'
 import type { Answer } from './asks'
-import { CLOSER, isNumbered, readSection, split, withoutCloser } from './section'
+import { CLOSER, briefly, isCut, isNumbered, readSection, split, wholly, withoutCloser } from './section'
 import type { Item } from './section'
 
 const ref = { plugin: 'needs-you', key: 'asks' } as const
 
 /** The Status key's body colour, `BODY` in the deck's `plugin/tools/export_faces.py`. */
 const BODY = '#d77757'
+
+/** The columns the creature takes beside a question above the prompt, its gap included. */
+const FIGURE_COLUMNS = 8
 
 /**
  * What Claude is told. The desktop app marks a session as waiting on the person when the last lines
@@ -154,27 +157,31 @@ async function submit($: EngineInterface, text: string): Promise<boolean> {
 }
 
 /**
- * Sends answers as Rob's reply, once: only the press that sets the items sending goes on. `choose`
- * picks them from the ask as it stands, since a drawing can be a press behind.
+ * Sends answers to these boxes as one reply from Rob, once: only the press that sets the items
+ * sending goes on. `choose` picks them from each ask as it stands, since a drawing can be a
+ * press behind.
  */
-async function send($: EngineInterface, section: string, choose: (ask: Ask) => Answer[]): Promise<void> {
-  let answers: Answer[] = []
+async function send($: EngineInterface, sections: string[], choose: (ask: Ask) => Answer[]): Promise<void> {
+  let sent: Array<{ section: string; answers: Answer[] }> = []
   let left = 0
   const isTaken = await changeAsks($, asks => {
-    const ask = asks.open.find(ask => ask.section === section)
-    if (ask === undefined) return null
-    answers = choose(ask)
-    if (answers.length === 0 || answers.some(({ item }) => !isOpen(ask, item))) return null
-    const { items } = readSection(section)
-    left = openItems(ask).filter(place => items[place]?.kind !== 'action' && !answers.some(({ item }) => item === place)).length
-    const picks = { ...ask.picks, ...Object.fromEntries(answers.map(({ item, choice }) => [String(item), choice])) }
-    const picked = { ...asks, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)) }
-    return move(picked, section, answers.map(({ item }) => item), 'sending')
+    const chosen = asks.open.filter(ask => sections.includes(ask.section)).map(ask => ({ ask, answers: choose(ask) }))
+    sent = chosen.filter(({ answers }) => answers.length > 0).map(({ ask, answers }) => ({ section: ask.section, answers }))
+    if (sent.length === 0 || chosen.some(({ ask, answers }) => answers.some(({ item }) => !isOpen(ask, item)))) return null
+    left = chosen.flatMap(({ ask, answers }) => {
+      const { items } = readSection(ask.section)
+      return openItems(ask).filter(place => items[place]?.kind !== 'action' && !answers.some(({ item }) => item === place))
+    }).length
+    return sent.reduce((now, { section, answers }) => {
+      const picks = Object.fromEntries(answers.map(({ item, choice }) => [String(item), choice]))
+      const picked = { ...now, open: now.open.map(ask => (ask.section === section ? { ...ask, picks: { ...ask.picks, ...picks } } : ask)) }
+      return move(picked, section, answers.map(({ item }) => item), 'sending')
+    }, asks)
   })
   if (!isTaken) return
   const rest = left > 0 ? `\n\n(I haven't answered the other ${left === 1 ? 'question' : `${left} questions`} yet.)` : ''
-  const isIn = await submit($, answersFor(section, answers) + rest)
-  await changeAsks($, asks => move(asks, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'))
+  const isIn = await submit($, sent.map(({ section, answers }) => answersFor(section, answers)).join('\n\n') + rest)
+  await changeAsks($, asks => sent.reduce((now, { section, answers }) => move(now, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'), asks))
 }
 
 /** Asks Claude to say more about one item, which stays open. */
@@ -194,14 +201,15 @@ async function explain($: EngineInterface, section: string, place: number): Prom
   if (!isIn) await changeAsks($, asks => mark(asks, false))
 }
 
-/** Presses a choice, or takes the press back. */
+/** Presses a choice, or takes the press back. Above the prompt, a press goes on to the next question. */
 async function pick($: EngineInterface, section: string, place: number, choice: number): Promise<void> {
   await changeAsks($, asks => {
     const ask = asks.open.find(ask => ask.section === section)
     if (ask === undefined || !isOpen(ask, place)) return null
     const { [String(place)]: held, ...others } = ask.picks
     const picks = held === choice ? others : { ...others, [String(place)]: choice }
-    return { ...asks, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)) }
+    const { at: _, ...rest } = asks
+    return { ...rest, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)), ...(held === choice ? { at: { section, item: place, isFull: asks.at?.isFull ?? false } } : {}) }
   })
 }
 
@@ -283,15 +291,58 @@ export const register: Register = on => {
 
     const buried = open.filter(ask => ask.isBuried)
     if (buried.length === 0) return next(e)
-    const items = buried.flatMap(itemsLeft)
-    return (
-      <Box flexDirection="column">
+    const fold = () => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))
+    if (asks.isFolded) {
+      return (
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Text color={BODY} bold>Needs you</Text>
-          <Text dimColor>{countOf(items)}</Text>
-          <Button key="fold" label={asks.isFolded ? 'Show' : 'Hide'} plain onPress={() => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))} />
+          <Text dimColor>{countOf(buried.flatMap(itemsLeft))}</Text>
+          <Button key="fold" label="Show" plain onPress={fold} />
         </Box>
-        {asks.isFolded ? null : buried.map(ask => <Box key={`ask-${keyOf(ask.section)}`}>{box($, e, asks, ask.section, `${keyOf(ask.section)}-`)}</Box>)}
+      )
+    }
+
+    // The desktop app gives these rows a height of twelve, and redraws them at every step of a scroll,
+    // which judders. So one question shows at a time, cut to what it asks, and More draws all of it.
+    const places = buried.flatMap(ask => openItems(ask).map(item => ({ ask, item })))
+    const turned = places.findIndex(({ ask, item }) => ask.section === asks.at?.section && item === asks.at.item)
+    const unpicked = places.findIndex(({ ask, item }) => ask.picks[String(item)] === undefined)
+    const index = turned >= 0 ? turned : Math.max(0, unpicked)
+    const shown = places[index]
+    const item = shown === undefined ? undefined : readSection(shown.ask.section).items[shown.item]
+    if (shown === undefined || item === undefined) return next(e)
+    const { section } = shown.ask
+    const isFull = turned >= 0 && asks.at?.isFull === true
+    const turn = (to: number, isFull = false) => {
+      const place = places[(to + places.length) % places.length]
+      return changeAsks($, now => (place === undefined ? null : { ...now, at: { section: place.ask.section, item: place.item, isFull } }))
+    }
+    const { answers, footer } = controls($, e, buried, ask => `${keyOf(ask.section)}-`)
+    const { Markdown } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row" columnGap={2}>
+        <Box flexShrink={0} alignItems="flex-start">{figure($, e, true)}</Box>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="xs">
+          <Box flexDirection="row" columnGap={1} alignItems="center">
+            <Text color={BODY} bold>Needs you</Text>
+            {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
+            {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
+            {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
+            {isCut(item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
+            <Button key="fold" label="Hide" plain onPress={fold} />
+          </Box>
+          {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
+          {isFull && item.note ? <Markdown text={item.note} /> : null}
+          {!isFull && isNumbered(item) ? (
+            <Box flexDirection="column">
+              {item.choices.map((choice, c) => (
+                <Text key={`choice-${c}`} maxLines={1}>{`${choice.number}. ${choice.label}${choice.isRecommended ? ' (recommended)' : ''}`}</Text>
+              ))}
+            </Box>
+          ) : null}
+          {answers(shown.ask, item, shown.item)}
+          {footer(() => changeAsks($, now => move(now, section, [shown.item], 'done')))}
+        </Box>
       </Box>
     )
   })
@@ -307,38 +358,112 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {found.before ? <Markdown text={found.before} /> : null}
-        <Box marginY={1}>{box($, e, asks, found.section, '')}</Box>
+        <Box marginY={1}>{box($, e, asks, found.section)}</Box>
         {found.after ? <Markdown text={found.after} /> : null}
       </Box>
     )
   })
 }
 
+/** The creature, or a mark in its place. The terminal hands out an Svg that draws nothing, so the surface decides. */
+function figure($: EngineInterface, e: RenderInput, isHopping: boolean) {
+  if (e.surface === 'terminal') {
+    const { Text } = $.ui.resolve(e)
+    return <Text color={BODY} bold>{isHopping ? '▲' : '■'}</Text>
+  }
+  const { Svg } = $.ui.resolve(e)
+  return <Svg source={creature(isHopping)} alt={isHopping ? 'Claude hopping' : 'Claude'} width={48} height={44} />
+}
+
+/**
+ * The buttons for these asks: `answers` draws one item's, and `footer` those for them all. `keysOf`
+ * starts the keys of an ask's buttons, so boxes in one site keep theirs apart.
+ */
+function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const sections = asks.map(ask => ask.section)
+  const picked = asks.flatMap(picksIn)
+  const decisions = asks.flatMap(ask => decisionsIn(ask).map(item => ({ ask, item })))
+  const openCount = asks.flatMap(openItems).length
+  const footerKeys = asks.length === 1 && asks[0] ? keysOf(asks[0]) : 'all-'
+
+  // The last decision answers at once. While others wait, a press is a pick, so that Rob is not
+  // sending a message per question.
+  const press = (ask: Ask, place: number, choice: number) => {
+    const isAlone = picked.length === 0 && decisions.every(one => one.ask === ask && one.item === place)
+    return isAlone ? send($, [ask.section], () => [{ item: place, choice }]) : pick($, ask.section, place, choice)
+  }
+
+  const answers = (ask: Ask, item: Item, place: number) => {
+    // Long choices are listed by whoever draws the question, and their buttons carry the numbers.
+    const numbered = isNumbered(item)
+    const held = ask.picks[String(place)]
+    const keys = keysOf(ask)
+    return (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="xs">
+        {item.choices.map((choice, c) => {
+          const face = numbered ? choice.number : choice.label
+          return (
+            <Button
+              key={`${keys}choice-${place}-${c}`}
+              label={held === c ? `✓ ${face}` : face}
+              variant={choice.isRecommended ? 'primary' : 'secondary'}
+              onPress={() => press(ask, place, c)}
+            />
+          )
+        })}
+        {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
+        {item.kind === 'action' ? null : (
+          <Button
+            key={`${keys}other-${place}`}
+            label={item.kind === 'decision' ? 'Something else' : 'Answer'}
+            plain
+            onPress={async () => {
+              const draft = (await $.prompt.read()).text
+              const { isFilled } = await $.prompt.fill({ text: `${draft.trim() === '' ? '' : '\n\n'}${item.question}\n`, mode: 'append' })
+              if (!isFilled) $.ui.toast('The prompt box could not take the question.')
+            }}
+          />
+        )}
+        {ask.explaining.includes(place) ? <Text dimColor>Asked for more</Text> : <Button key={`${keys}explain-${place}`} label="Explain" plain onPress={() => explain($, ask.section, place)} />}
+      </Box>
+    )
+  }
+
+  const footer = (dismiss: () => Promise<boolean>) => (
+    <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="xs" alignItems="center">
+      {picked.length > 0 ? (
+        <Button
+          key={`${footerKeys}send`}
+          label={decisions.every(({ ask, item }) => ask.picks[String(item)] !== undefined) ? 'Send answers' : `Send ${picked.length} of ${openCount}`}
+          variant="primary"
+          onPress={() => send($, sections, picksIn)}
+        />
+      ) : null}
+      {decisions.length > 1 && asks.flatMap(recommendedIn).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
+        <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : 'Accept all recommended'} onPress={() => send($, sections, recommendedIn)} />
+      ) : null}
+      <Button key={`${footerKeys}dismiss`} label="Dismiss" plain onPress={dismiss} />
+      {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
+    </Box>
+  )
+
+  return { answers, footer }
+}
+
 /**
  * The box: the creature, the label and what the section asks. With nothing in it still waiting for
- * Rob it is settled, and shows the section as written. `keys` starts every button's key, so two
- * boxes in one site keep theirs apart.
+ * Rob it is settled, and shows the section as written.
  */
-function box($: EngineInterface, e: RenderInput, asks: Asks, section: string, keys: string) {
+function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
   const isHeld = asks.open.some(ask => ask.section === section)
   const ask = live(asks.open).find(ask => ask.section === section)
   const { Box, Text, Markdown, Button } = $.ui.resolve(e)
-  const isHopping = ask !== undefined
-
-  // The terminal has no Svg; its table hands one out anyway, as an empty fragment, so the
-  // surface decides, not whether the element exists.
-  let figure
-  if (e.surface === 'terminal') {
-    figure = <Text color={BODY} bold>{isHopping ? '▲' : '■'}</Text>
-  } else {
-    const { Svg } = $.ui.resolve(e)
-    figure = <Svg source={creature(isHopping)} alt={isHopping ? 'Claude hopping' : 'Claude'} width={48} height={44} />
-  }
 
   return (
-    <Box flexDirection="row" borderStyle="round" borderColor={BODY} borderDimColor={!isHopping} paddingX={1} columnGap={2} flexGrow={1}>
-      <Box flexShrink={0} alignItems="flex-start">{figure}</Box>
-      <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+    <Box flexDirection="row" borderStyle="round" borderColor={BODY} borderDimColor={ask === undefined} paddingX={1} columnGap={2} flexGrow={1}>
+      <Box flexShrink={0} alignItems="flex-start">{figure($, e, ask !== undefined)}</Box>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="xs">
         <Text color={BODY} bold>Needs you</Text>
         {ask === undefined ? settled() : open(ask)}
       </Box>
@@ -362,7 +487,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string, ke
         <Markdown text={section} />
         {isHeld ? null : (
           <Box flexDirection="row">
-            <Button key={`${keys}reopen`} label="Reopen" plain onPress={reopen} />
+            <Button key="reopen" label="Reopen" plain onPress={reopen} />
           </Box>
         )}
       </Box>
@@ -371,82 +496,21 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string, ke
 
   function open(ask: Ask) {
     const { intro, items } = readSection(section)
-    const picked = picksIn(ask)
-    const decisions = items.flatMap((item, i) => (item.kind === 'decision' && isOpen(ask, i) ? [i] : []))
-    // His own picks stand, and the rest take the recommended choice.
-    const recommended = (now: Ask): Answer[] =>
-      items.flatMap((item, i) =>
-        item.kind === 'decision' && isOpen(now, i) ? [{ item: i, choice: now.picks[String(i)] ?? item.choices.findIndex(choice => choice.isRecommended) }] : [],
-      )
-    const openCount = openItems(ask).length
-
-    // The last decision in the box answers at once. While others wait, a press is a pick, so that
-    // Rob is not sending a message per question.
-    const press = (place: number, choice: number) => {
-      const isAlone = picked.length === 0 && decisions.every(i => i === place)
-      return isAlone ? send($, section, () => [{ item: place, choice }]) : pick($, section, place, choice)
-    }
-
+    const { answers, footer } = controls($, e, [ask], () => '')
     return (
-      <Box flexDirection="column" rowGap={1}>
+      <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
-        {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(ask, item, i, press)}</Box> : <Text key={`item-${i}`} dimColor>✓ {item.question}</Text>))}
-        <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
-          {picked.length > 0 ? (
-            <Button
-              key={`${keys}send`}
-              label={decisions.every(i => ask.picks[String(i)] !== undefined) ? 'Send answers' : `Send ${picked.length} of ${openCount}`}
-              variant="primary"
-              onPress={() => send($, section, picksIn)}
-            />
-          ) : null}
-          {decisions.length > 1 && recommended(ask).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
-            <Button key={`${keys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : 'Accept all recommended'} onPress={() => send($, section, recommended)} />
-          ) : null}
-          <Button key={`${keys}dismiss`} label="Dismiss" plain onPress={() => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) }))} />
-          {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
-        </Box>
+        {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {item.question}</Text>))}
+        {footer(() => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
   }
 
-  function row(ask: Ask, item: Item, place: number, press: (place: number, choice: number) => Promise<void>) {
-    // Long choices stay readable as a numbered list, and their buttons carry the numbers.
-    const numbered = isNumbered(item)
-    const list = numbered
-      ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`).join('')
-      : ''
-    const held = ask.picks[String(place)]
+  function row(item: Item, buttons: ReturnType<ReturnType<typeof controls>['answers']>) {
     return (
-      <Box flexDirection="column">
-        <Markdown text={item.kind === 'decision' ? `- ${item.question}${list}` : item.text} />
-        <Box flexDirection="row" flexWrap="wrap" columnGap={1} paddingLeft={2}>
-          {item.choices.map((choice, c) => {
-            const face = numbered ? choice.number : choice.label
-            return (
-              <Button
-                key={`${keys}choice-${place}-${c}`}
-                label={held === c ? `✓ ${face}` : face}
-                variant={choice.isRecommended ? 'primary' : 'secondary'}
-                onPress={() => press(place, c)}
-              />
-            )
-          })}
-          {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(place, 0)} /> : null}
-          {item.kind === 'action' ? null : (
-            <Button
-              key={`${keys}other-${place}`}
-              label={item.kind === 'decision' ? 'Something else' : 'Answer'}
-              plain
-              onPress={async () => {
-                const draft = (await $.prompt.read()).text
-                const { isFilled } = await $.prompt.fill({ text: `${draft.trim() === '' ? '' : '\n\n'}${item.question}\n`, mode: 'append' })
-                if (!isFilled) $.ui.toast('The prompt box could not take the question.')
-              }}
-            />
-          )}
-          {ask.explaining.includes(place) ? <Text dimColor>Asked for more</Text> : <Button key={`${keys}explain-${place}`} label="Explain" plain onPress={() => explain($, section, place)} />}
-        </Box>
+      <Box flexDirection="column" rowGap="xs">
+        <Markdown text={wholly(item)} />
+        <Box paddingLeft={2}>{buttons}</Box>
         {item.note ? (
           <Box paddingLeft={2}>
             <Markdown text={item.note} />

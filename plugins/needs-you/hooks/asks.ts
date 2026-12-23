@@ -41,6 +41,21 @@ export function picksIn(ask: Ask): Answer[] {
     .sort((a, b) => a.item - b.item)
 }
 
+/** The decisions of an ask still waiting for Rob. */
+export function decisionsIn(ask: Ask): number[] {
+  const { items } = readSection(ask.section)
+  return openItems(ask).filter(place => items[place]?.kind === 'decision')
+}
+
+/** An answer to each decision: his own pick where he has made one, and the recommended choice for the rest, or -1. */
+export function recommendedIn(ask: Ask): Answer[] {
+  const { items } = readSection(ask.section)
+  return decisionsIn(ask).map(item => ({
+    item,
+    choice: ask.picks[String(item)] ?? items[item]?.choices.findIndex(choice => choice.isRecommended) ?? -1,
+  }))
+}
+
 /**
  * The asks with these items of one moved on: `sending` as an answer leaves, then `done` once Claude
  * has it, or `open` if it was refused, with the pick still made. Each move touches only its own

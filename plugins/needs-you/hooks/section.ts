@@ -267,3 +267,36 @@ const wordingOf = (item: Item) =>
 export function isSame(a: Item, b: Item): boolean {
   return wordingOf(a) === wordingOf(b)
 }
+
+/** A question longer than this is cut to the sentences that ask, where there is room for one only. */
+const LONGEST_QUESTION = 240
+
+/** Text on one line without its markup: bold, backticks and a link's address go. */
+const plainly = (text: string) =>
+  text.replace(/`([^`]*)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)]*\)/g, (_, code, bold, link) => code ?? bold ?? link).replace(/\s+/g, ' ').trim()
+
+/**
+ * An item in a few plain words, for where there is little room: no markup, no code block, and where a
+ * question comes with a lot of context, only the sentences that ask it.
+ */
+export function briefly(item: Item): string {
+  const text = plainly(item.question.replace(/\s*(`{3,}|~{3,}).*$/, ''))
+  if (text.length <= LONGEST_QUESTION) return text
+  const asking = text.split(/(?<=[.!?]["')]*)\s+/).filter(sentence => ENDS_QUESTION.test(sentence))
+  return asking.length > 0 ? `… ${asking.join(' ')}` : text
+}
+
+/** Whether `briefly`, on `lines` lines and with a line to each choice, leaves some of the item out. */
+export function isCut(item: Item, columns: number, lines: number): boolean {
+  const whole = plainly(item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, ''))
+  const brief = briefly(item)
+  const isChoiceCut = isNumbered(item) && item.choices.some(choice => choice.label.length > columns)
+  return brief !== whole || brief.length > columns * lines || item.note !== '' || isChoiceCut
+}
+
+/** An item as Markdown, whole but for its note. */
+export function wholly(item: Item): string {
+  if (item.kind !== 'decision') return item.text
+  const choices = isNumbered(item) ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`) : []
+  return `- ${item.question}${choices.join('')}`
+}
