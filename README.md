@@ -24,11 +24,23 @@ claude plugin install needs-you@fresh2o-plugins
 https://github.com/user-attachments/assets/dc29b0c6-68a3-48ad-90cb-7b5c6df6fb8b
 
 
-When Claude needs something from you, such as a decision, an approval or a command only you can run, it opens its reply with a `**Needs you**` line. This plugin finds that line and draws the section under it in a box, with a small Claude creature hopping beside it. The creature keeps hopping until you send your next prompt, so you can see at a glance that a reply is waiting on you.
+When Claude needs something from you, such as a decision, an approval or a command only you can run, it opens its reply with a `**Needs you**` line. This plugin finds that line and draws the section under it in a box, with a small Claude creature hopping beside it until you have dealt with it.
 
-A decision written as a question, with its choices as a numbered list under it, gets one button per choice. Pressing a button sends the question and your choice as your reply. If the section holds several decisions, your picks collect and send together. Add `(recommended)` after a choice to make it the primary button. When a choice is longer than 40 characters, the choices stay listed as text and the buttons show their numbers instead, so no button runs past the box. A note written after the choices, after a blank line and indented no deeper than the choices, shows under the buttons.
+**Answering.** Each bullet in the section is answered on its own:
 
-The plugin only draws what Claude writes. It makes no model calls. For it to do anything, Claude has to write the section, so add something like this to your `~/.claude/CLAUDE.md`:
+- A question with its choices as a numbered list under it gets a button per choice. Add `(recommended)` after a choice to make it the primary button. When a choice is longer than 40 characters, the choices stay listed as text and the buttons show their numbers.
+- **Something else** puts the question in the prompt box for you to answer in words. **Explain** asks Claude to say more and leaves the question open.
+- Something for you to do gets a **Done** button.
+
+If the section holds one question, a press sends your answer. If it holds several, your presses collect: send the ones you have made and come back to the rest, or type a message and they go with it. **Accept all recommended** answers every question at once.
+
+**Staying open.** An ask stays open until you answer it, dismiss it or type a message of your own. A background task, another session or the desktop app's pull request monitor doesn't close it, and a new ask doesn't replace it unless it asks the same thing again. If your message closed something you still wanted, press **Reopen**. Open asks are saved with the conversation, so they are still there when you resume it.
+
+**Finding it.** When later replies, or a long reply of its own, have pushed the box up the transcript, the open questions and their buttons show above the prompt box as well.
+
+**The sidebar.** The desktop app marks a session as waiting for you when a reply ends with a question, and a Needs you section opens the reply. So the plugin adds a short instruction to the system prompt that has Claude end those replies with the line `Over to you?`, and hides that line when it draws the reply. You will still see it in a copied or exported transcript.
+
+The plugin makes no model calls of its own. For it to do anything, Claude has to write the section, so add something like this to your `~/.claude/CLAUDE.md`:
 
 ```markdown
 If anything needs me (a decision, an approval, something only I can do), open the reply
@@ -40,7 +52,7 @@ it, such as the exact command or the steps. Put the reasoning, and what each cho
 after the section. Leave the line out when nothing needs me.
 ```
 
-needs-you uses Claude Code's plugin hooks to draw inside the session. It was built on Claude Code 2.1.288 and tested in the desktop app's Code tab. It has not been tested in the terminal.
+needs-you uses Claude Code's plugin hooks to draw inside the session. Version 2 was built on Claude Code 2.1.354 for the desktop app's Code tab. An older Claude Code that can't save an ask with the conversation forgets it when the session restarts. It has not been tested in the terminal.
 
 ## A note on trust
 

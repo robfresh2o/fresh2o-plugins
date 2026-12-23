@@ -8,7 +8,7 @@
     {
       "name": "needs-you",
       "source": "./plugins/needs-you",
-      "description": "Highlights the Needs you section of a reply, with a hopping Claude beside it, and turns its decisions into buttons."
+      "description": "Highlights the Needs you section of a reply, with a hopping Claude beside it, turns its questions into buttons, and keeps it open until you answer."
     }
   ]
 }
