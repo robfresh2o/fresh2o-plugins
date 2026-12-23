@@ -239,6 +239,15 @@ describe('answering part of a box', () => {
     expect(await isOpen($, THREE)).toBe(false)
   })
 
+  test('an answered question is drawn without its markup', async ($, on) => {
+    const { reply } = engine(on)
+    const text = '**Needs you**\n- **Name.** Is `**bold**` [right](https://example.com)?\n  1. Yes\n  2. No\n- Restart it.'
+    await reply($, text)
+    const ui = await message($, text)
+    await ui.press({ key: 'choice-0-0' })
+    expect(await ui.find({ type: 'Text', text: '✓ Name. Is **bold** right?' }) !== undefined).toBe(true)
+  })
+
   test('pressing a pick again takes it back', async ($, on) => {
     const { reply } = engine(on)
     await reply($, THREE)
@@ -574,6 +583,16 @@ describe('above the prompt', () => {
     await ui.press({ key })
     await Promise.allSettled([ui.press({ key })])
     expect(await words(ui)).toEqual(['Needs you', '2 of 3', 'Three?'])
+  })
+
+  test('a pick goes on past a question that has one already', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, FOUR)
+    await (await message($, FOUR)).press({ key: 'choice-1-0' })
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    await pressAbove(ui, 'Yes')
+    expect(await words(ui)).toContain('Three?')
   })
 
   test('starts at the first question without a pick', async ($, on) => {

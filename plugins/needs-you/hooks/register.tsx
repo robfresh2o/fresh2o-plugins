@@ -508,7 +508,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
     return (
       <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
-        {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {item.question}</Text>))}
+        {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {briefly(item)}</Text>))}
         {footer('dismiss', () => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
