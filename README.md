@@ -24,7 +24,7 @@ claude plugin install needs-you@fresh2o-plugins
 https://github.com/user-attachments/assets/dc29b0c6-68a3-48ad-90cb-7b5c6df6fb8b
 
 
-When Claude needs something from you, such as a decision, an approval or a command only you can run, it opens its reply with a `**Needs you**` line. This plugin finds that line and draws the section under it in a box, with a small Claude creature hopping beside it until you have dealt with it.
+When Claude needs something from you, such as a decision, an approval or a command only you can run, it opens its reply with a `**Needs you**` line. This plugin finds that line and keeps the section under it just above the prompt box, with a small Claude creature hopping beside it, until you have dealt with it.
 
 **Answering.** Each bullet in the section is answered on its own:
 
@@ -36,7 +36,9 @@ If the section holds one question, a press sends your answer. If it holds severa
 
 **Staying open.** An ask stays open until you answer it, dismiss it or type a message of your own. A background task, another session or the desktop app's pull request monitor doesn't close it, and a new ask only replaces it when the question and its choices are worded the same. The plugin asks Claude to repeat an open question that way. If it words one differently you get a second box, which you can dismiss. Up to eight replies' asks are kept, and after that the oldest goes. If your message closed something you still wanted, press **Reopen**. Open asks are saved with the conversation, so they are still there when you resume it.
 
-**Finding it.** When later replies, or a long reply of its own, have pushed the box up the transcript, its questions show above the prompt box as well, one at a time. A press picks an answer and goes on to the next question without one. **Back** and **Next** turn between them. A question that comes with a lot of context is cut to what it asks, and **More** shows all of it. **Hide** folds it to one line. **Dismiss** there takes away the question shown, where in the reply it takes away the whole box.
+**Above the prompt.** Open questions show one at a time, so there is nothing to scroll. A press picks an answer and goes on to the next question without one. **Back** and **Next** turn between them. A question that comes with a lot of context is cut to what it asks, and **More** shows all of it. **Dismiss** takes away the question shown, and **Hide** folds them all to one line.
+
+**In the reply.** While a section is open, the reply holds one line in its place. Once it is settled the section is back in full, with **Reopen** under it. In VS Code and the mobile apps the reply keeps the whole box and its buttons, since the rows above the prompt may be out of sight there. **Dismiss** in that box takes away all of it.
 
 **The sidebar.** The desktop app marks a session as waiting for you when a reply ends with a question, and a Needs you section opens the reply. So the plugin adds a short instruction to the system prompt that has Claude end those replies with the line `Over to you?`, and hides that line when it draws the reply. You will still see it in a copied or exported transcript.
 

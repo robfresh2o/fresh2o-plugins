@@ -1,8 +1,6 @@
 /** A Needs you section that Rob has not finished with. Items are named by their place in it. */
 export type Ask = {
   section: string
-  /** Whether its box is likely off the screen, so it is drawn above the prompt as well. */
-  isBuried: boolean
   /** The items answered, or asked again since in a newer section. */
   done: number[]
   /** The items whose answer is on its way, until Claude has it or the engine refuses it. */

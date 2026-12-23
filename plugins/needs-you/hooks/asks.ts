@@ -2,7 +2,6 @@
 
 import type { Ask, Asks } from '../types'
 import { isSame, readSection } from './section'
-import type { Split } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
 export const MARKDOWN_LIMIT = 10000
@@ -20,9 +19,6 @@ export function turnTo(asks: Asks, at: Asks['at']): Asks {
 
 /** The most asks kept open at once. The oldest go first. */
 const MOST_OPEN = 8
-
-/** A reply with more than this under its section pushes the box off the screen by itself. */
-const LONG_REPLY = 600
 
 /** Whether an item still waits for Rob. One whose answer is on its way does not. */
 export function isOpen(ask: Ask, item: number): boolean {
@@ -85,17 +81,15 @@ export function move(asks: Asks, section: string, items: number[], to: 'sending'
 
 /**
  * The asks once a reply has put a new one. Whatever the new one asks again is done in the older
- * asks, whose boxes the reply has pushed up. If its answer is on its way, it is so in the new one.
+ * asks. If its answer is on its way, it is so in the new one.
  */
-export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
+export function withAsk(asks: Asks, section: string): Asks {
   const fresh = readSection(section).items
   const others = { ...asks, open: asks.open.filter(ask => ask.section !== section) }
   const older = others.open.reduce((now, ask) => {
     const again = readSection(ask.section).items.flatMap((item, i) => (fresh.some(one => isSame(one, item)) ? [i] : []))
     return move(now, ask.section, again, 'done')
   }, others)
-  // A reply the engine draws in place of the box has no box in it either.
-  const isBuried = after.length > LONG_REPLY || before.length > MARKDOWN_LIMIT
   const waiting = fresh.flatMap((item, place) =>
     asks.open.flatMap(ask =>
       readSection(ask.section).items.flatMap((one, i) => (ask.sending.includes(i) && isSame(one, item) ? [{ place, choice: ask.picks[String(i)] }] : [])),
@@ -103,7 +97,6 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   )
   const ask: Ask = {
     section,
-    isBuried,
     done: [],
     sending: [...new Set(waiting.map(({ place }) => place))],
     picks: Object.fromEntries(waiting.flatMap(({ place, choice }) => (choice === undefined ? [] : [[String(place), choice]]))),
@@ -112,7 +105,7 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   // What he has turned to stays, since he may be reading it above the prompt as the reply lands.
   return {
     ...older,
-    open: [...older.open.map(one => ({ ...one, isBuried: true, explaining: [] })), ask].slice(-MOST_OPEN),
+    open: [...older.open.map(one => ({ ...one, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
     isFolded: false,
   }

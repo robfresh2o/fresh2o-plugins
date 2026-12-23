@@ -44,8 +44,9 @@ function engine(on: any) {
   }
 }
 
-const message = ($: any, text: string) =>
-  $.ui.mount({ plugin: 'needs-you', surface: 'desktop', component: 'AssistantMessage', props: { text, isFirstOfReply: true } })
+/** The reply's own box, on a surface that draws it with its buttons while it is open. */
+const message = ($: any, text: string, surface = 'mobile') =>
+  $.ui.mount({ plugin: 'needs-you', surface, component: 'AssistantMessage', props: { text, isFirstOfReply: true } })
 
 const band = ($: any, surface = 'desktop', props = {}) =>
   $.ui.mount({
@@ -419,43 +420,82 @@ describe('above the prompt', () => {
   const ONE = ['Hide', 'Braeburn', 'Russet', 'Something else', 'Explain', 'Dismiss']
   const buttons = async ($: any, surface = 'desktop', props = {}) => labels(await band($, surface, props))
 
-  test('draws nothing while the box is at the foot of the transcript', async ($, on) => {
+  test('draws nothing until something is asked', async ($, on) => {
     const { reply } = engine(on)
-    expect(await buttons($)).toEqual([])
-    await reply($, APPLES)
+    await reply($, 'CI is green.')
     expect(await buttons($)).toEqual([])
   })
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile']) {
-    test(`draws an ask a later reply has pushed up (${surface})`, async ($, on) => {
+    test(`draws an ask as soon as it is put, and through later replies (${surface})`, async ($, on) => {
       const { reply, say } = engine(on)
       await reply($, APPLES)
+      expect(await buttons($, surface)).toEqual(ONE)
       await say($, APP_EVENT, 'sdk')
       await reply($, 'CI is green.')
       expect(await buttons($, surface)).toEqual(ONE)
     })
   }
 
-  test('draws an ask that opens a long reply', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `${APPLES}\n\n${'The rest of the report goes on. '.repeat(30)}`)
-    expect(await buttons($)).toContain('Braeburn')
-  })
-
-  for (const [length, isDrawn] of [[600, false], [601, true]] as const) {
-    test(`${length} characters under the section ${isDrawn ? 'push' : 'do not push'} the box up`, async ($, on) => {
-      const { reply } = engine(on)
-      await reply($, `${APPLES}\n\n${'x'.repeat(length)}`)
-      expect((await buttons($)).length > 0).toBe(isDrawn)
-    })
-  }
-
-  test('draws an ask that a different one has pushed up', async ($, on) => {
+  test('a new reply lets Explain be pressed again on an earlier ask', async ($, on) => {
     const { reply } = engine(on)
     await reply($, APPLES)
     await (await message($, APPLES)).press({ key: 'explain-0' })
+    expect(await buttons($)).not.toContain('Explain')
     await reply($, FENCE)
-    expect(await buttons($)).toEqual(ONE)
+    expect(await buttons($)).toContain('Explain')
+  })
+
+  for (const surface of ['desktop', 'terminal']) {
+    test(`the reply holds a line in place of the open box, and the box once it is settled (${surface})`, async ($, on) => {
+      const { reply } = engine(on)
+      const text = `Morning.\n\n${THREE}\n\nThe rest of the report.`
+      await reply($, text)
+      const ui = await message($, text, surface)
+      const texts = async () => (await ui.findAll({ type: 'Text' })).map((one: any) => one.text)
+      const markdown = async () => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
+      expect(await texts()).toEqual(['Needs you', '3 things, above the prompt box'])
+      expect(await markdown()).toEqual(['Morning.', 'The rest of the report.'])
+      expect(await labels(ui)).toEqual([])
+      await pressAbove(await band($), 'Dismiss')
+      expect(await texts()).toContain('2 things, above the prompt box')
+      await pressAbove(await band($), 'Dismiss')
+      await pressAbove(await band($), 'Dismiss')
+      expect(await markdown()).toContain(THREE.split('\n').slice(1).join('\n'))
+      expect(await labels(ui)).toEqual(['Reopen'])
+    })
+  }
+
+  for (const surface of ['mobile', 'vscode']) {
+    test(`the reply keeps the box and its buttons (${surface})`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, APPLES)
+      expect(await labels(await message($, APPLES, surface))).toEqual(['Braeburn', 'Russet', 'Something else', 'Explain', 'Dismiss'])
+    })
+  }
+
+  test('the terminal draws a mark in place of the creature', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, APPLES)
+    expect(await words(await band($, 'terminal'))).toContain('▲')
+    expect(await words(await band($))).not.toContain('▲')
+  })
+
+  test('no two rows of buttons are closer than md, which is what the desktop app needs to part them', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, THREE)
+    await pressAbove(await band($), 'Yes')
+    for (const ui of [await band($), await message($, THREE)]) {
+      const boxes = await ui.findAll({ type: 'Box' })
+      const holds = (node: any): boolean => node?.type === 'Button' || (node?.children ?? []).some(holds)
+      const wraps = boxes.filter((one: any) => one.props.flexWrap === 'wrap')
+      expect(wraps.length).toBeGreaterThan(1)
+      expect(wraps.map((one: any) => one.props.rowGap)).toEqual(wraps.map(() => 'md'))
+      const isRow = (node: any) => node?.type === 'Box' && node.props.flexWrap === 'wrap'
+      const last = boxes.filter((one: any) => one.props.flexDirection === 'column' && isRow((one.children ?? []).at(-1)) && one.children.filter(holds).length > 1)
+      expect(last.length).toBeGreaterThan(0)
+      for (const one of last) expect(['md', 'lg']).toContain(one.props.rowGap)
+    }
   })
 
   test('a new ask ends the offer to reopen the last ones', async ($, on) => {
@@ -554,7 +594,7 @@ describe('above the prompt', () => {
     await reply($, 'CI is green.')
     await (await band($)).press({ key: 'next' })
     await reply($, FENCE)
-    expect(await words(await band($))).toContain('2 of 3')
+    expect(await words(await band($))).toEqual(['Needs you', '2 of 4', 'Which branch does it land on?'])
   })
 
   const FOUR = `**Needs you**\n${['One', 'Two', 'Three', 'Four'].map(name => `- ${name}?\n  1. Yes\n  2. No`).join('\n')}`
@@ -1280,6 +1320,8 @@ describe('while an answer waits to go in', () => {
     const sent = ui.press({ key: 'choice-0-1' })
     await waiting(2)
     expect(await labels(ui)).toEqual([])
+    // The reply shows what was asked again, not a line that says nothing is left of it.
+    expect(await (await message($, APPLES, 'desktop')).find({ type: 'Markdown' }) !== undefined).toBe(true)
     held[0]?.let()
     await typed
     expect(await labels(await band($))).toEqual([])

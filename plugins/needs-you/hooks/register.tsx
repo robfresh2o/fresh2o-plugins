@@ -13,8 +13,8 @@
  *
  * An ask stays open until Rob answers, dismisses it or types a message of his own, or Claude
  * asks the same thing again. Open asks are kept with the conversation, so they are still open when
- * the session is resumed. Once later replies, or the rest of its own reply, push an ask up the
- * transcript, it is drawn above the prompt as well.
+ * the session is resumed. They are drawn above the prompt, where no reply can push them up, and the
+ * reply they came from holds a line in their place until they are settled.
  *
  * `section.ts` reads the reply, `asks.ts` keeps what is open. No model is called.
  */
@@ -228,9 +228,9 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return result
     const found = split(withoutCloser(result.text))
     await changeAsks($, asks => {
-      if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found)
+      if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found.section)
       if (asks.open.length === 0) return null
-      return { ...asks, open: asks.open.map(ask => ({ ...ask, isBuried: true, explaining: [] })) }
+      return { ...asks, open: asks.open.map(ask => ({ ...ask, explaining: [] })) }
     })
     return result
   })
@@ -284,20 +284,19 @@ export const register: Register = on => {
       return (
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Text dimColor>Your message closed {countOf(items)}.</Text>
-          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, now => ({ ...now, open: [...now.closed.map(ask => ({ ...ask, isBuried: true })), ...now.open], closed: [] }))} />
+          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, now => ({ ...now, open: [...now.closed, ...now.open], closed: [] }))} />
           <Button key="forget" label="OK" plain onPress={() => changeAsks($, now => ({ ...now, closed: [] }))} />
         </Box>
       )
     }
 
-    const buried = open.filter(ask => ask.isBuried)
-    if (buried.length === 0) return next(e)
+    if (open.length === 0) return next(e)
     const fold = () => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))
     if (asks.isFolded) {
       return (
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Text color={BODY} bold>Needs you</Text>
-          <Text dimColor>{countOf(buried.flatMap(itemsLeft))}</Text>
+          <Text dimColor>{countOf(open.flatMap(itemsLeft))}</Text>
           <Button key="fold" label="Show" plain onPress={fold} />
         </Box>
       )
@@ -305,7 +304,7 @@ export const register: Register = on => {
 
     // The desktop app gives these rows a height of twelve, and redraws them at every step of a scroll,
     // which judders. So one question shows at a time, cut to what it asks, and More draws all of it.
-    const places = buried.flatMap(ask => openItems(ask).map(item => ({ ask, item })))
+    const places = open.flatMap(ask => openItems(ask).map(item => ({ ask, item })))
     const turned = places.findIndex(({ ask, item }) => ask.section === asks.at?.section && item === asks.at.item)
     const unpicked = places.findIndex(({ ask, item }) => ask.picks[String(item)] === undefined)
     const index = turned >= 0 ? turned : Math.max(0, unpicked)
@@ -323,33 +322,37 @@ export const register: Register = on => {
       const place = places.slice(index + 1).find(({ ask, item }) => ask.picks[String(item)] === undefined)
       return place && { section: place.ask.section, item: place.item, isFull: false }
     }
-    const { answers, footer } = controls($, e, buried, ask => `${keyOf(ask.section)}-`, onward)
+    const { answers, footer } = controls($, e, open, ask => `${keyOf(ask.section)}-`, onward)
     const { intro } = readSection(section)
     const { Markdown } = $.ui.resolve(e)
     return (
       <Box flexDirection="row" columnGap={2}>
         <Box flexShrink={0} alignItems="flex-start">{figure($, e, true)}</Box>
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="xs">
-          <Box flexDirection="row" columnGap={1} alignItems="center">
-            <Text color={BODY} bold>Needs you</Text>
-            {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
-            {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
-            {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
-            {isCut(intro, item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
-            <Button key="fold" label="Hide" plain onPress={fold} />
-          </Box>
-          {isFull && intro ? <Markdown text={intro} /> : null}
-          {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
-          {isFull && item.note ? <Markdown text={item.note} /> : null}
-          {!isFull && isNumbered(item) ? (
-            <Box flexDirection="column">
-              {item.choices.map((choice, c) => (
-                <Text key={`choice-${c}`} maxLines={1}>{choiceLine(choice)}</Text>
-              ))}
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="sm">
+          <Box flexDirection="column" rowGap="xs">
+            <Box flexDirection="row" columnGap={1} alignItems="center">
+              <Text color={BODY} bold>Needs you</Text>
+              {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
+              {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
+              {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
+              {isCut(intro, item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
+              <Button key="fold" label="Hide" plain onPress={fold} />
             </Box>
-          ) : null}
-          {answers(shown.ask, item, shown.item)}
-          {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => changeAsks($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+            {isFull && intro ? <Markdown text={intro} /> : null}
+            {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
+            {isFull && item.note ? <Markdown text={item.note} /> : null}
+            {!isFull && isNumbered(item) ? (
+              <Box flexDirection="column">
+                {item.choices.map((choice, c) => (
+                  <Text key={`choice-${c}`} maxLines={1}>{choiceLine(choice)}</Text>
+                ))}
+              </Box>
+            ) : null}
+          </Box>
+          <Box flexDirection="column" rowGap="md">
+            {answers(shown.ask, item, shown.item)}
+            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => changeAsks($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+          </Box>
         </Box>
       </Box>
     )
@@ -362,11 +365,24 @@ export const register: Register = on => {
       return next(text === e.props.text.trimEnd() ? e : { ...e, props: { ...e.props, text } })
     }
     const asks = await readAsks($)
-    const { Box, Markdown } = $.ui.resolve(e)
+    const { Box, Text, Markdown } = $.ui.resolve(e)
+    // While it is open it is above the prompt, so here a line stands in for it. A phone may keep
+    // those rows out of sight, and VS Code is untried, so there the box is drawn in the reply too.
+    const ask = live(asks.open).find(ask => ask.section === found.section)
+    const isAbove = ask !== undefined && (e.surface === 'desktop' || e.surface === 'terminal')
     return (
       <Box flexDirection="column">
         {found.before ? <Markdown text={found.before} /> : null}
-        <Box marginY={1}>{box($, e, asks, found.section)}</Box>
+        <Box marginY={1}>
+          {isAbove ? (
+            <Box flexDirection="row" columnGap={1}>
+              <Text color={BODY} bold>Needs you</Text>
+              <Text dimColor>{countOf(itemsLeft(ask))}, above the prompt box</Text>
+            </Box>
+          ) : (
+            box($, e, asks, found.section)
+          )}
+        </Box>
         {found.after ? <Markdown text={found.after} /> : null}
       </Box>
     )
@@ -386,6 +402,9 @@ function figure($: EngineInterface, e: RenderInput, isHopping: boolean) {
 /**
  * The buttons for these asks: `answers` draws one item's, and `footer` those for them all. `keysOf`
  * starts the keys of an ask's buttons, so boxes in one site keep theirs apart. `onward` is `pick`'s.
+ *
+ * Rows of buttons need `md` between them. The desktop app draws a button 4 px over its row at the top and
+ * the bottom, so the 8 px of `xs` leaves two rows touching.
  */
 function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string, onward?: () => Asks['at']) {
   const { Box, Text, Button } = $.ui.resolve(e)
@@ -408,7 +427,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     const held = ask.picks[String(place)]
     const keys = keysOf(ask)
     return (
-      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="xs">
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md">
         {item.choices.map((choice, c) => {
           const face = numbered ? choice.number : choice.label
           return (
@@ -439,7 +458,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
   }
 
   const footer = (dismissKey: string, dismiss: () => Promise<boolean>) => (
-    <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="xs" alignItems="center">
+    <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
       {picked.length > 0 ? (
         <Button
           key={`${footerKeys}send`}
@@ -487,8 +506,8 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       changeAsks($, asks => {
         if (asks.open.some(one => one.section === section)) return null
         const shut = asks.closed.find(one => one.section === section)
-        const fresh = { section, isBuried: true, done: [], sending: [], picks: {}, explaining: [] }
-        return { ...asks, open: [...asks.open, shut ? { ...shut, isBuried: true } : fresh], closed: asks.closed.filter(one => one !== shut) }
+        const fresh = { section, done: [], sending: [], picks: {}, explaining: [] }
+        return { ...asks, open: [...asks.open, shut ?? fresh], closed: asks.closed.filter(one => one !== shut) }
       })
     return (
       <Box flexDirection="column">
