@@ -22,9 +22,9 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, isOpen, live, move, openItems, picksIn, recommendedIn, withAsk, withMessage } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, isOpen, live, move, openItems, picksIn, recommendedIn, turnTo, withAsk, withMessage } from './asks'
 import type { Answer } from './asks'
-import { CLOSER, briefly, isCut, isNumbered, readSection, split, wholly, withoutCloser } from './section'
+import { CLOSER, briefly, choiceLine, isCut, isNumbered, readSection, split, wholly, withoutCloser } from './section'
 import type { Item } from './section'
 
 const ref = { plugin: 'needs-you', key: 'asks' } as const
@@ -201,15 +201,16 @@ async function explain($: EngineInterface, section: string, place: number): Prom
   if (!isIn) await changeAsks($, asks => mark(asks, false))
 }
 
-/** Presses a choice, or takes the press back. Above the prompt, a press goes on to the next question. */
-async function pick($: EngineInterface, section: string, place: number, choice: number): Promise<void> {
+/** Presses a choice, or takes the press back. `onward` is the question to turn to after a press above the prompt. */
+async function pick($: EngineInterface, section: string, place: number, choice: number, onward?: () => Asks['at']): Promise<void> {
   await changeAsks($, asks => {
     const ask = asks.open.find(ask => ask.section === section)
     if (ask === undefined || !isOpen(ask, place)) return null
     const { [String(place)]: held, ...others } = ask.picks
-    const picks = held === choice ? others : { ...others, [String(place)]: choice }
-    const { at: _, ...rest } = asks
-    return { ...rest, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)), ...(held === choice ? { at: { section, item: place, isFull: asks.at?.isFull ?? false } } : {}) }
+    const isTakenBack = held === choice
+    const picks = isTakenBack ? others : { ...others, [String(place)]: choice }
+    const picked = { ...asks, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)) }
+    return onward === undefined || isTakenBack ? picked : turnTo(picked, onward())
   })
 }
 
@@ -315,9 +316,15 @@ export const register: Register = on => {
     const isFull = turned >= 0 && asks.at?.isFull === true
     const turn = (to: number, isFull = false) => {
       const place = places[(to + places.length) % places.length]
-      return changeAsks($, now => (place === undefined ? null : { ...now, at: { section: place.ask.section, item: place.item, isFull } }))
+      return changeAsks($, now => (place === undefined ? null : turnTo(now, { section: place.ask.section, item: place.item, isFull })))
     }
-    const { answers, footer } = controls($, e, buried, ask => `${keyOf(ask.section)}-`)
+    // On from the one shown to the next without a pick. When there is none, back to the first without.
+    const onward = (): Asks['at'] => {
+      const place = places.slice(index + 1).find(({ ask, item }) => ask.picks[String(item)] === undefined)
+      return place && { section: place.ask.section, item: place.item, isFull: false }
+    }
+    const { answers, footer } = controls($, e, buried, ask => `${keyOf(ask.section)}-`, onward)
+    const { intro } = readSection(section)
     const { Markdown } = $.ui.resolve(e)
     return (
       <Box flexDirection="row" columnGap={2}>
@@ -328,20 +335,21 @@ export const register: Register = on => {
             {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
             {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
             {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
-            {isCut(item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
+            {isCut(intro, item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
             <Button key="fold" label="Hide" plain onPress={fold} />
           </Box>
+          {isFull && intro ? <Markdown text={intro} /> : null}
           {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
           {isFull && item.note ? <Markdown text={item.note} /> : null}
           {!isFull && isNumbered(item) ? (
             <Box flexDirection="column">
               {item.choices.map((choice, c) => (
-                <Text key={`choice-${c}`} maxLines={1}>{`${choice.number}. ${choice.label}${choice.isRecommended ? ' (recommended)' : ''}`}</Text>
+                <Text key={`choice-${c}`} maxLines={1}>{choiceLine(choice)}</Text>
               ))}
             </Box>
           ) : null}
           {answers(shown.ask, item, shown.item)}
-          {footer(() => changeAsks($, now => move(now, section, [shown.item], 'done')))}
+          {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => changeAsks($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
         </Box>
       </Box>
     )
@@ -377,9 +385,9 @@ function figure($: EngineInterface, e: RenderInput, isHopping: boolean) {
 
 /**
  * The buttons for these asks: `answers` draws one item's, and `footer` those for them all. `keysOf`
- * starts the keys of an ask's buttons, so boxes in one site keep theirs apart.
+ * starts the keys of an ask's buttons, so boxes in one site keep theirs apart. `onward` is `pick`'s.
  */
-function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string) {
+function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string, onward?: () => Asks['at']) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const sections = asks.map(ask => ask.section)
   const picked = asks.flatMap(picksIn)
@@ -391,7 +399,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
   // sending a message per question.
   const press = (ask: Ask, place: number, choice: number) => {
     const isAlone = picked.length === 0 && decisions.every(one => one.ask === ask && one.item === place)
-    return isAlone ? send($, [ask.section], () => [{ item: place, choice }]) : pick($, ask.section, place, choice)
+    return isAlone ? send($, [ask.section], () => [{ item: place, choice }]) : pick($, ask.section, place, choice, onward)
   }
 
   const answers = (ask: Ask, item: Item, place: number) => {
@@ -430,7 +438,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     )
   }
 
-  const footer = (dismiss: () => Promise<boolean>) => (
+  const footer = (dismissKey: string, dismiss: () => Promise<boolean>) => (
     <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="xs" alignItems="center">
       {picked.length > 0 ? (
         <Button
@@ -441,9 +449,9 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
         />
       ) : null}
       {decisions.length > 1 && asks.flatMap(recommendedIn).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
-        <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : 'Accept all recommended'} onPress={() => send($, sections, recommendedIn)} />
+        <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
       ) : null}
-      <Button key={`${footerKeys}dismiss`} label="Dismiss" plain onPress={dismiss} />
+      <Button key={dismissKey} label="Dismiss" plain onPress={dismiss} />
       {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
     </Box>
   )
@@ -501,7 +509,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
         {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {item.question}</Text>))}
-        {footer(() => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
+        {footer('dismiss', () => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
   }

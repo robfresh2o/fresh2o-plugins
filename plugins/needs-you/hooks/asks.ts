@@ -12,6 +12,12 @@ export const NONE: Asks = { open: [], closed: [], isFolded: false }
 /** An answer to one item: its place in the section, and the choice pressed (0 for Done). */
 export type Answer = { item: number; choice: number }
 
+/** The asks turned to this question above the prompt, or to the first with no pick. */
+export function turnTo(asks: Asks, at: Asks['at']): Asks {
+  const { at: _, ...rest } = asks
+  return at === undefined ? rest : { ...rest, at }
+}
+
 /** The most asks kept open at once. The oldest go first. */
 const MOST_OPEN = 8
 
@@ -103,7 +109,9 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
     picks: Object.fromEntries(waiting.flatMap(({ place, choice }) => (choice === undefined ? [] : [[String(place), choice]]))),
     explaining: [],
   }
+  // What he has turned to stays, since he may be reading it above the prompt as the reply lands.
   return {
+    ...older,
     open: [...older.open.map(one => ({ ...one, isBuried: true, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
     isFolded: false,

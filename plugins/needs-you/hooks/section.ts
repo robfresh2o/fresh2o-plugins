@@ -272,8 +272,10 @@ export function isSame(a: Item, b: Item): boolean {
 const LONGEST_QUESTION = 240
 
 /** Text on one line without its markup: bold, backticks and a link's address go. */
-const plainly = (text: string) =>
-  text.replace(/`([^`]*)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)]*\)/g, (_, code, bold, link) => code ?? bold ?? link).replace(/\s+/g, ' ').trim()
+function plainly(text: string): string {
+  const bare = text.replace(/`([^`]*)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)]*\)/g, (_, code, bold, link) => code ?? plainly(bold ?? link))
+  return bare.replace(/\s+/g, ' ').trim()
+}
 
 /**
  * An item in a few plain words, for where there is little room: no markup, no code block, and where a
@@ -286,17 +288,43 @@ export function briefly(item: Item): string {
   return asking.length > 0 ? `… ${asking.join(' ')}` : text
 }
 
-/** Whether `briefly`, on `lines` lines and with a line to each choice, leaves some of the item out. */
-export function isCut(item: Item, columns: number, lines: number): boolean {
-  const whole = plainly(item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, ''))
+/** A choice on a line of its own, where long choices are listed beside numbered buttons. */
+export function choiceLine(choice: Choice): string {
+  return `${choice.number}. ${choice.label}${choice.isRecommended ? ' (recommended)' : ''}`
+}
+
+/** How many lines the text takes, broken between words. */
+function linesOf(text: string, columns: number): number {
+  let lines = 1
+  let used = 0
+  for (const word of text.split(' ')) {
+    if (used > 0 && used + 1 + word.length > columns) {
+      lines++
+      used = 0
+    }
+    used += (used > 0 ? 1 : 0) + word.length
+    lines += Math.ceil(used / columns) - 1
+    used = used > columns ? used % columns || columns : used
+  }
+  return lines
+}
+
+/**
+ * Whether `briefly`, on `lines` lines and with a line to each choice, leaves some of the item out: its
+ * section's lead-in, a link's address and a note count too.
+ */
+export function isCut(intro: string, item: Item, columns: number, lines: number): boolean {
+  const whole = item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, '')
   const brief = briefly(item)
-  const isChoiceCut = isNumbered(item) && item.choices.some(choice => choice.label.length > columns)
-  return brief !== whole || brief.length > columns * lines || item.note !== '' || isChoiceCut
+  const isChoiceCut = isNumbered(item) && item.choices.some(choice => choiceLine(choice).length > columns)
+  const hasLink = /\]\([^)]*\)/.test([whole, ...item.choices.map(choice => choice.answer)].join(' '))
+  return intro !== '' || brief !== plainly(whole) || hasLink || linesOf(brief, columns) > lines || item.note !== '' || isChoiceCut
 }
 
 /** An item as Markdown, whole but for its note. */
 export function wholly(item: Item): string {
   if (item.kind !== 'decision') return item.text
-  const choices = isNumbered(item) ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`) : []
+  const isListed = isNumbered(item) || item.choices.some(choice => /\]\([^)]*\)/.test(choice.answer))
+  const choices = isListed ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`) : []
   return `- ${item.question}${choices.join('')}`
 }

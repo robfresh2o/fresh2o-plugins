@@ -532,20 +532,106 @@ describe('above the prompt', () => {
     const ui = await band($)
     await ui.press({ key: 'next' })
     await pressAbove(ui, 'release')
-    expect(await words(ui)).toContain('1 of 3')
-    await ui.press({ key: 'next' })
+    expect(await words(ui)).toContain('3 of 3')
+    await ui.press({ key: 'back' })
     await pressAbove(ui, '✓ release')
     expect(await words(ui)).toContain('2 of 3')
     expect(await labels(ui)).toContain('release')
   })
 
-  test('a new ask starts at the first question without a pick', async ($, on) => {
+  test('a new ask leaves the question being read where it is', async ($, on) => {
     const { reply } = engine(on)
     await reply($, THREE)
     await reply($, 'CI is green.')
     await (await band($)).press({ key: 'next' })
     await reply($, FENCE)
-    expect(await words(await band($))).toContain('1 of 3')
+    expect(await words(await band($))).toContain('2 of 3')
+  })
+
+  const FOUR = `**Needs you**\n${['One', 'Two', 'Three', 'Four'].map(name => `- ${name}?\n  1. Yes\n  2. No`).join('\n')}`
+
+  test('a pick goes on past a question that was skipped, and comes round to it last', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, FOUR)
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    await ui.press({ key: 'next' })
+    const seen: string[] = []
+    for (let i = 0; i < 3; i++) {
+      await pressAbove(ui, 'Yes')
+      seen.push((await words(ui))[2])
+    }
+    expect(seen).toEqual(['Three?', 'Four?', 'One?'])
+  })
+
+  test('Dismiss goes on to the next question, and a second press does not take that one', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, FOUR)
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    await ui.press({ key: 'next' })
+    const key = (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === 'Dismiss')?.props.key
+    await ui.press({ key })
+    await Promise.allSettled([ui.press({ key })])
+    expect(await words(ui)).toEqual(['Needs you', '2 of 3', 'Three?'])
+  })
+
+  test('starts at the first question without a pick', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, FOUR)
+    await (await message($, FOUR)).press({ key: 'choice-0-0' })
+    await reply($, 'CI is green.')
+    expect(await words(await band($))).toContain('Two?')
+  })
+
+  test('a lead-in line alone is reason to offer More', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\nPR 7 deletes the old table.\n- Merge it?\n  1. Yes\n  2. No')
+    await reply($, 'CI is green.')
+    expect(await buttons($)).toContain('More')
+  })
+
+  test('accept-all says how many it answers', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, THREE)
+    await reply($, 'CI is green.')
+    expect(await buttons($)).toContain('Accept all 2 recommended')
+  })
+
+  test('a pick in the reply does not turn the question above the prompt', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, FOUR)
+    await reply($, 'CI is green.')
+    await (await band($)).press({ key: 'next' })
+    await (await message($, FOUR)).press({ key: 'choice-3-0' })
+    expect(await words(await band($))).toContain('Two?')
+  })
+
+  test('the next question opens cut after one shown in full, and taking a pick back leaves it in full', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, `**Needs you**\n- See [one](https://example.com). One?\n  1. Yes\n  2. No\n- See [two](https://example.com). Two?\n  1. Yes\n  2. No`)
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    await pressAbove(ui, 'More')
+    await pressAbove(ui, 'Yes')
+    expect(await labels(ui)).toContain('More')
+    await pressAbove(ui, 'Back')
+    await pressAbove(ui, 'More')
+    await pressAbove(ui, '✓ Yes')
+    expect(await labels(ui)).toContain('Less')
+  })
+
+  test('More draws the line that leads in to the questions, and a link in a choice', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\nPR 7 deletes the old table.\n- Merge it?\n  1. Yes, as [planned](https://example.com)\n  2. No')
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    expect(await ui.findAll({ type: 'Markdown' })).toEqual([])
+    await pressAbove(ui, 'More')
+    expect((await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)).toEqual([
+      'PR 7 deletes the old table.',
+      '- Merge it?\n  1. Yes, as [planned](https://example.com)\n  2. No',
+    ])
   })
 
   test('picks from several boxes go in one message', async ($, on) => {
@@ -617,6 +703,13 @@ describe('above the prompt', () => {
     expect(await words(await band($))).toContain(text)
   })
 
+  test('a link inside bold loses its address', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\n- **Is [the page](https://example.com) ready?**')
+    await reply($, 'CI is green.')
+    expect(await words(await band($))).toContain('Is the page ready?')
+  })
+
   test('an action is drawn without its code block', async ($, on) => {
     const { reply } = engine(on)
     await reply($, '**Needs you**\n- Run this:\n  ```bash\n  make it so\n  ```')
@@ -676,14 +769,21 @@ describe('above the prompt', () => {
   // The drawing is 80 columns, 72 of them beside the creature.
   for (const [what, text, isOffered] of [
     ['a short question', 'Ship it?', false],
-    ['three full lines', `${x(214)} ?`, false],
-    ['a character over three lines', `${x(215)} ?`, true],
+    ['three full lines', `${x(72)} ${x(72)} ${x(71)}?`, false],
+    ['a character over three lines', `${x(72)} ${x(72)} ${x(72)}?`, true],
+    ['words that break into a fourth line', `${x(40)} ${x(40)} ${x(40)} ${x(40)}?`, true],
+    ['four words that fill two lines but for the spaces', `${x(36)} ${x(36)} ${x(36)} ${x(36)}?`, true],
+    ['one long word on three lines', `${x(215)}?`, false],
+    ['one long word on four lines', `${x(216)}?`, true],
     ['a note under the choices', 'Ship it?\n  1. Yes\n  2. No\n\n  Either works.', true],
     ['a code block', 'Run this:\n  ```\n  one\n  ```', true],
     ['steps', 'Restart it:\n  1. Quit.\n  2. Open.', true],
-    ['bold and a link', '**Read** [the plan](https://example.com).', false],
-    ['choices that fit a line each', `Which?\n  1. ${x(72)}\n  2. B`, false],
-    ['a choice over a line', `Which?\n  1. ${x(73)}\n  2. B`, true],
+    ['bold and code', '**Read** `plan.md`.', false],
+    ['a link', 'Read [the plan](https://example.com).', true],
+    ['a link in a choice', 'Which?\n  1. [This](https://example.com)\n  2. That', true],
+    ['choices that fit a line each', `Which?\n  1. ${x(69)}\n  2. ${x(55)} (recommended)`, false],
+    ['a choice over a line', `Which?\n  1. ${x(70)}\n  2. B`, true],
+    ['a recommended choice over a line', `Which?\n  1. ${x(56)} (recommended)\n  2. B`, true],
   ] as const) {
     test(`${isOffered ? 'offers' : 'does not offer'} More for ${what}`, async ($, on) => {
       const { reply } = engine(on)
