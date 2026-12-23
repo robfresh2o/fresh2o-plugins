@@ -33,6 +33,7 @@ function engine(on: any) {
   })
   on('ui.render', ($: any, e: any) => $.ui.resolve(e).Text({ children: `engine: ${e.props.text ?? ''}` }))
   return {
+    last,
     submitted,
     filled,
     draft,
@@ -1429,13 +1430,14 @@ test('OK ends the offer to reopen', async ($, on) => {
 describe("the sidebar's waiting mark", () => {
   /** The desktop app beneath the plugin: it refuses while `app.isWorking`, and keeps the order of things. */
   function desktop(on: any) {
-    const app = { isWorking: false }
+    const app = { isWorking: false, isSilent: false }
     const log: string[] = []
     /** How many prompts had gone when each call came. */
     const sentBefore: number[] = []
     const kit = engine(on)
     const clock = mock.clock(on)
-    on('mcp.call', (_$: unknown, e: any) => {
+    on('mcp.call', async (_$: unknown, e: any) => {
+      if (app.isSilent) await clock.sleep(60_000)
       sentBefore.push(kit.submitted.length)
       log.push(`${e.server} ${e.tool} ${JSON.stringify(e.args)}${app.isWorking ? ' refused' : ''}`)
       return { value: { content: [], isError: app.isWorking } }
@@ -1453,13 +1455,34 @@ describe("the sidebar's waiting mark", () => {
     expect(submitted).toHaveLength(1)
   })
 
-  test('goes for Explain, and is left to the app for a typed message', async ($, on) => {
+  test('stays while anything is still open: after Explain, and after part of a box', async ($, on) => {
     const { reply, log, say } = desktop(on)
-    await reply($, APPLES)
-    await (await message($, APPLES)).press({ key: 'explain-0' })
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'explain-0' })
+    await ui.press({ key: 'choice-0-0' })
+    await ui.press({ key: 'send' })
+    expect(log).toEqual([])
+    await ui.press({ key: 'choice-1-0' })
+    expect(log).toEqual([])
+    await ui.press({ key: 'done-2' })
     expect(log).toEqual([MARK])
+    await reply($, APPLES)
+    // The app takes it off by itself for a typed message.
     await say($, 'the red ones')
     expect(log).toEqual([MARK])
+  })
+
+  test('an app that never answers holds the answer up for a second at most', async ($, on) => {
+    const { reply, app, clock, submitted } = desktop(on)
+    await reply($, APPLES)
+    app.isSilent = true
+    const sent = (await message($, APPLES)).press({ key: 'choice-0-1' })
+    await clock.advance(999)
+    expect(submitted).toEqual([])
+    await clock.advance(1)
+    await sent
+    expect(submitted).toHaveLength(1)
   })
 
   test('goes when the last question is dismissed, and not before', async ($, on) => {
@@ -1476,12 +1499,18 @@ describe("the sidebar's waiting mark", () => {
     expect(log).toEqual([MARK, MARK])
   })
 
-  test('refused while the session works, it goes once the next turn has ended', async ($, on) => {
-    const { reply, log, app, clock } = desktop(on)
-    await reply($, APPLES)
-    app.isWorking = true
+  /** An answer pressed while Claude works: it waits for that turn to end, and then starts its own. */
+  async function pressedMidTurn($: any, on: any) {
+    const kit = desktop(on)
+    await kit.reply($, APPLES)
+    kit.app.isWorking = true
     await (await message($, APPLES)).press({ key: 'choice-0-1' })
-    app.isWorking = false
+    kit.app.isWorking = false
+    return kit
+  }
+
+  test('refused while the session works, it goes once the turn the answer starts has ended', async ($, on) => {
+    const { reply, log, clock } = await pressedMidTurn($, on)
     await reply($, 'Bought.')
     await clock.advance(1499)
     expect(log).toEqual([`${MARK} refused`])
@@ -1492,15 +1521,60 @@ describe("the sidebar's waiting mark", () => {
     expect(log).toHaveLength(2)
   })
 
-  test('stays when that turn has asked something new', async ($, on) => {
+  test('dismissed while the session works, it goes once that turn has ended', async ($, on) => {
     const { reply, log, app, clock } = desktop(on)
     await reply($, APPLES)
     app.isWorking = true
-    await (await message($, APPLES)).press({ key: 'choice-0-1' })
+    await (await message($, APPLES)).press({ key: 'dismiss' })
     app.isWorking = false
-    await reply($, FENCE)
+    await reply($, 'Done.')
     await clock.advance(1500)
-    expect(log).toEqual([`${MARK} refused`])
+    expect(log).toEqual([`${MARK} refused`, MARK])
+  })
+
+  for (const [what, text, reason] of [
+    ['has asked something new', FENCE, 'answer'],
+    ['ends on a question of its own', 'All green.\n\nShall I merge it?', 'answer'],
+    ['has a question on the line before its last', 'Shall I merge it?\nIt is green.', 'answer'],
+    ['failed', '', 'error'],
+    ['was stopped', 'Half of', 'aborted'],
+  ] as const) {
+    test(`stays when that turn ${what}`, async ($, on) => {
+      const { log, clock, last } = await pressedMidTurn($, on)
+      last.text = text
+      await $.turn.complete({ answer: text, durationMs: 1, isAborted: false, turnId: 't2', reason } as any)
+      await clock.advance(1500)
+      expect(log).toEqual([`${MARK} refused`])
+    })
+  }
+
+  test('a question earlier in the reply does not hold it', async ($, on) => {
+    const { reply, log, clock } = await pressedMidTurn($, on)
+    await reply($, 'Was it the cache? It was.\n\nFixed.\n\nMerged.')
+    await clock.advance(1500)
+    expect(log).toHaveLength(2)
+  })
+
+  test('an answer that was refused owes nothing', async ($, on) => {
+    const log: string[] = []
+    const clock = mock.clock(on)
+    const last = { text: APPLES }
+    on('turn.complete', () => ({ text: last.text }))
+    on('prompt.submit', () => ({ drop: 'no' }))
+    on('ui.toast', () => ({ value: undefined }))
+    on('mcp.call', () => {
+      log.push('refused')
+      return { value: { content: [], isError: true } }
+    })
+    const end = () => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+    await end()
+    const ui = await message($, APPLES)
+    await ui.press({ key: 'choice-0-1' })
+    await $.prompt.submit({ text: 'x', wait: false, origin: { kind: 'task-notification' } })
+    last.text = 'Noted.'
+    await end()
+    await clock.advance(1500)
+    expect(log).toEqual(['refused'])
   })
 
   test('is not looked for again after it has gone', async ($, on) => {

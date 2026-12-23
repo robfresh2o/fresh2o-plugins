@@ -147,31 +147,46 @@ async function changeAsks($: EngineInterface, change: (asks: Asks) => Asks | nul
 /** How long after a turn ends the app takes its session as at rest. */
 const REST_MS = 1500
 
-/** A dot the app would not take off, because the session was working. `turn.complete` tries once more. */
+/** How long an answer waits for the app to take its mark off. The answer matters and the mark does not. */
+const DOT_MS = 1000
+
+/** A mark the app would not take off, because the session was working. `turn.complete` tries once more. */
 const dot = { isOwed: false }
 
 /**
- * Takes the waiting mark off this session in the desktop app's sidebar, as "Mark as completed" on its
- * row does. The app does that by itself only for a message it records as typed, and it records
- * what a mod submits as the mod's (engine 2.1.354, December 2026). It settles the question that stands
- * and no later one. Says whether it was taken off: the app refuses while the session works.
+ * Takes the waiting mark off this session in the desktop app's sidebar once nothing is open, as "Mark
+ * as completed" on its row does. The app does that by itself only for a message it records as
+ * typed, and it records what a mod submits as the mod's (engine 2.1.354, December 2026). It
+ * settles the question that stands and no later one. Says whether the mark is still owed: the app
+ * refuses while the session works.
  */
 async function clearDot($: EngineInterface): Promise<boolean> {
+  if (live((await readAsks($)).open).length > 0) return false
   try {
-    return !(await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })).isError
+    const late = $.clock.sleep(DOT_MS).then(() => ({ isError: true }))
+    return (await Promise.race([$.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' }), late])).isError
   } catch {
     // Not in the desktop app, which is the only one with the mark.
     return false
   }
 }
 
+/** Whether the desktop app takes this reply for a question: a "?" in its last two lines. It marks those itself. */
+function endsAsking(text: string): boolean {
+  return text.split('\n').filter(line => line.trim() !== '').slice(-2).some(line => /\?[*_`)"']*(\s|$)/.test(line))
+}
+
 /** Submits as Rob, and says whether it went in. It waits for a turn under way to end first. */
 async function submit($: EngineInterface, text: string): Promise<boolean> {
-  // Before it goes, since the session works from then on.
-  dot.isOwed = !(await clearDot($))
+  // Before it goes, since the session works from then on. An answer pressed while it already works
+  // waits for that turn to end, so the mark is then for the end of the turn the answer starts.
+  const isOwed = await clearDot($)
   try {
     const sent = await $.prompt.submit({ text, asUser: true })
-    if (sent.drop === undefined) return true
+    if (sent.drop === undefined) {
+      dot.isOwed = isOwed
+      return true
+    }
   } catch {
     // Refused all the same, and told below.
   }
@@ -210,7 +225,7 @@ async function send($: EngineInterface, sections: string[], choose: (ask: Ask) =
 /** Dismisses, and takes the mark off when nothing is left to wait for. */
 async function dismiss($: EngineInterface, change: (asks: Asks) => Asks): Promise<void> {
   await changeAsks($, change)
-  if (live((await readAsks($)).open).length === 0) dot.isOwed = !(await clearDot($))
+  dot.isOwed = await clearDot($)
 }
 
 /** Asks Claude to say more about one item, which stays open. */
@@ -263,9 +278,8 @@ export const register: Register = on => {
     })
     if (dot.isOwed) {
       dot.isOwed = false
-      $.clock.after(REST_MS, async () => {
-        if (live((await readAsks($)).open).length === 0) await clearDot($)
-      })
+      // The app marks a turn that failed, or that ends on a question, and those marks are new.
+      if (e.reason === 'answer' && !endsAsking(result.text)) $.clock.after(REST_MS, () => void clearDot($))
     }
     return result
   })
