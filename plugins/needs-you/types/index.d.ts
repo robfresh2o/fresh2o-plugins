@@ -5,7 +5,9 @@ export type Ask = {
   isBuried: boolean
   /** The items answered, or asked again since in a newer section. */
   done: number[]
-  /** The choice pressed on each item and not sent yet. */
+  /** The items whose answer is on its way, until Claude has it or the engine refuses it. */
+  sending: number[]
+  /** The choice pressed on each item that Claude does not have yet. */
   picks: Record<string, number>
   /** The items Rob has asked to have explained, until the next reply. */
   explaining: number[]

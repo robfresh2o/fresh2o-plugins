@@ -247,32 +247,30 @@ export function readSection(section: string): { intro: string; items: Item[] } {
   return { intro: intro.join('\n').trim(), items: blocks.map(itemOf) }
 }
 
-/** Words that say nothing about which ask it is. */
-const COMMON = new Set(
-  'a an and any are as at be been but by can could did do does for from had has have how i if in into is it its me my now of on or our should so some still than that the their them then there these they this those to up us was we were what when where which who will with would you your'.split(' '),
-)
+/** Whether an item opens by saying that it was asked before, as the instruction to Claude has it. */
+const STILL_OPEN = /^[*_\s]*still open\b/i
 
-/** Claude saying that it has asked this already. */
-const ASKED_BEFORE = /\b(still (open|waiting|stands|unanswered|needs?)|from (before|my last|my previous|earlier)|as before|asked (before|earlier|already))\b/i
+const wordsOf = (item: Item) => new Set(item.question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
 
-/** The words of an ask that tell it from another, without addresses, which run long and alike. */
-function wordsOf(item: Item): string[] {
-  const text = item.question.toLowerCase().replace(/https?:\/\/[^\s)]+/g, ' ')
-  return [...new Set(text.match(/[\p{L}\p{N}]+/gu) ?? [])].filter(word => !COMMON.has(word))
+/** How much of the shorter question is in the other, from 0 to 1. */
+function overlap(a: Item, b: Item): number {
+  const [x, y] = [wordsOf(a), wordsOf(b)]
+  return [...x].filter(word => y.has(word)).length / Math.max(1, Math.min(x.size, y.size))
 }
 
+/** An item as it reads, whatever its spacing and whichever choice is recommended. */
+const wordingOf = (item: Item) => [item.kind === 'decision' ? item.question : item.text, ...item.choices.map(choice => choice.answer)].join('\n').replace(/\s+/g, ' ')
+
 /**
- * Whether the later ask puts the earlier one again. Taking two asks for one loses the earlier, and
- * missing a repeat only leaves it to be dismissed, so this leans to missing: nearly every word
- * of the shorter must be in the other, all of them under ten words, and a number in one that is
- * swapped for another in the other (PR 7, PR 8) makes them different. Where Claude says that it is
- * asking again, just over half will do.
+ * Which of the earlier items the later one asks again, by their places. Two different asks can be
+ * nearly the same words, and taking one for the other loses an ask, so only the same wording
+ * counts, or Claude saying "Still open". Then it is the one earlier item most like it, if at
+ * least half of the shorter is in the other. A repeat this misses is a box to dismiss.
  */
-export function isRepeat(later: Item, earlier: Item): boolean {
-  const [x, y] = [wordsOf(later), wordsOf(earlier)]
-  const [short, long] = x.length <= y.length ? [x, y] : [y, x]
-  if (short.length === 0) return later.text === earlier.text
-  const missing = short.filter(word => !long.includes(word))
-  if (missing.some(word => /\d/.test(word)) && long.some(word => /\d/.test(word) && !short.includes(word))) return false
-  return missing.length <= short.length * (ASKED_BEFORE.test(later.text) ? 0.45 : 0.1)
+export function askedAgain(later: Item, earlier: Item[]): number[] {
+  const same = earlier.flatMap((item, i) => (wordingOf(item) === wordingOf(later) ? [i] : []))
+  if (same.length > 0 || !STILL_OPEN.test(later.question)) return same
+  const likeness = earlier.map(item => overlap(later, item))
+  const most = Math.max(0, ...likeness)
+  return most >= 0.5 ? [likeness.lastIndexOf(most)] : []
 }

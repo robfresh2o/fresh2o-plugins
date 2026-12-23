@@ -1,7 +1,7 @@
 /** What is still open, kept with the conversation, and the changes made to it. */
 
 import type { Ask, Asks } from '../types'
-import { isRepeat, readSection } from './section'
+import { askedAgain, readSection } from './section'
 import type { Split } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
@@ -18,8 +18,19 @@ const MOST_OPEN = 8
 /** A reply with more than this under its section pushes the box off the screen by itself. */
 const LONG_REPLY = 600
 
+/** Whether an item still waits for Rob. One whose answer is on its way does not. */
 export function isOpen(ask: Ask, item: number): boolean {
-  return !ask.done.includes(item)
+  return !ask.done.includes(item) && !ask.sending.includes(item)
+}
+
+/** The places of the items still waiting for Rob. */
+export function openItems(ask: Ask): number[] {
+  return readSection(ask.section).items.flatMap((_, i) => (isOpen(ask, i) ? [i] : []))
+}
+
+/** The asks with something still waiting for Rob. */
+export function liveAsks(asks: Asks): Ask[] {
+  return asks.open.filter(ask => openItems(ask).length > 0)
 }
 
 /** The picks waiting to be sent, in the order they are asked. */
@@ -30,32 +41,42 @@ export function picksIn(ask: Ask): Answer[] {
     .sort((a, b) => a.item - b.item)
 }
 
-/** The asks with these items of one settled. An ask with nothing left open goes. */
-export function settle(asks: Asks, section: string, items: number[]): Asks {
-  const count = readSection(section).items.length
-  const open = asks.open.flatMap(ask => {
-    if (ask.section !== section) return [ask]
-    const done = [...new Set([...ask.done, ...items])]
-    const picks = Object.fromEntries(Object.entries(ask.picks).filter(([item]) => !done.includes(Number(item))))
-    return done.length >= count ? [] : [{ ...ask, done, picks }]
-  })
-  return { ...asks, open }
+/**
+ * The asks with these items of one moved on: `sending` as an answer leaves, then `done` once Claude
+ * has it, or `open` if it was refused, with the pick still made. Each move touches only its own
+ * items, so whatever else changed while the answer waited stands. An ask with every item done goes.
+ */
+export function move(asks: Asks, section: string, items: number[], to: 'sending' | 'done' | 'open'): Asks {
+  const isMoved = (item: number) => items.includes(item)
+  const moved = (ask: Ask): Ask => {
+    if (ask.section !== section) return ask
+    const sending = ask.sending.filter(item => !isMoved(item))
+    if (to === 'open') return { ...ask, sending }
+    if (to === 'sending') return { ...ask, sending: [...sending, ...items] }
+    const picks = Object.fromEntries(Object.entries(ask.picks).filter(([item]) => !isMoved(Number(item))))
+    return { ...ask, sending, picks, done: [...ask.done.filter(item => !isMoved(item)), ...items] }
+  }
+  const isLeft = (ask: Ask) => ask.done.length < readSection(ask.section).items.length
+  return { ...asks, open: asks.open.map(moved).filter(isLeft), closed: asks.closed.map(moved).filter(isLeft) }
 }
 
 /**
- * The asks once a reply has put a new one. Whatever the new one asks again is settled in the older
+ * The asks once a reply has put a new one. Whatever the new one asks again is done in the older
  * asks, whose boxes the reply has pushed up.
  */
 export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
-  const fresh = readSection(section).items
   let older: Asks = { ...asks, open: asks.open.filter(ask => ask.section !== section) }
-  for (const ask of older.open) {
-    const again = readSection(ask.section).items.flatMap((item, i) => (fresh.some(one => isRepeat(one, item)) ? [i] : []))
-    if (again.length > 0) older = settle(older, ask.section, again)
+  for (const item of readSection(section).items) {
+    const earlier = older.open.flatMap(ask => openItems(ask).map(place => ({ section: ask.section, place })))
+    const again = askedAgain(item, earlier.flatMap(one => readSection(one.section).items[one.place] ?? []))
+    for (const i of again) {
+      const one = earlier[i]
+      if (one !== undefined) older = move(older, one.section, [one.place], 'done')
+    }
   }
   // A reply the engine draws in place of the box has no box in it either.
   const isBuried = after.length > LONG_REPLY || before.length > MARKDOWN_LIMIT
-  const ask: Ask = { section, isBuried, done: [], picks: {}, explaining: [] }
+  const ask: Ask = { section, isBuried, done: [], sending: [], picks: {}, explaining: [] }
   return {
     open: [...older.open.map(one => ({ ...one, isBuried: true, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
@@ -63,13 +84,10 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   }
 }
 
-/**
- * The asks with some put back as they stood before an answer that never reached Claude. What has
- * changed in other asks since is kept.
- */
-export function restore(asks: Asks, before: Ask[]): Asks {
-  const isBack = (ask: Ask) => before.some(one => one.section === ask.section)
-  return { ...asks, open: [...before, ...asks.open.filter(ask => !isBack(ask))], closed: asks.closed.filter(ask => !isBack(ask)) }
+/** The asks as a session starts with them. An answer that was on its way when the last one ended is not. */
+export function onStart(asks: Asks): Asks {
+  const rested = (ask: Ask): Ask => ({ ...ask, sending: [], explaining: [] })
+  return { ...asks, open: asks.open.map(rested), closed: asks.closed.map(rested) }
 }
 
 /** What answers send as Rob's reply: each question, then the choice he made. */
@@ -84,23 +102,34 @@ export function answersFor(section: string, answers: Answer[]): string {
     .join('\n\n')
 }
 
-/** What a message Rob typed becomes, and what it leaves open. */
-export function withMessage(asks: Asks, typed: string): { text: string; asks: Asks | null } {
-  if (asks.open.length === 0) return { text: typed, asks: asks.closed.length > 0 ? { ...asks, closed: [] } : null }
+/** The items of one ask that a message settles. */
+export type Settled = { section: string; items: number[] }
+
+/**
+ * What a message Rob typed becomes, and the items it settles: the picks he has made, which go with
+ * it, and any question it quotes. With neither, it is taken as his answer to everything.
+ */
+export function withMessage(asks: Asks, typed: string): { text: string; settles: Settled[]; isForAll: boolean } {
   const flat = typed.replace(/\s+/g, ' ')
   const answers: string[] = []
-  let left: Asks = { ...asks, closed: [] }
-  let isAnswer = false
+  const settles: Settled[] = []
   for (const ask of asks.open) {
-    const picked = picksIn(ask)
-    const quoted = readSection(ask.section).items.flatMap((item, i) => (isOpen(ask, i) && item.question !== '' && flat.includes(item.question) ? [i] : []))
+    const { items } = readSection(ask.section)
+    const quoted = openItems(ask).filter(place => {
+      const question = items[place]?.question ?? ''
+      return question !== '' && flat.includes(question)
+    })
     // A question he quotes and then answers in words is answered by the words, not by a pick.
-    const sent = picked.filter(({ item }) => !quoted.includes(item))
+    const sent = picksIn(ask).filter(({ item }) => !quoted.includes(item))
     if (sent.length > 0) answers.push(answersFor(ask.section, sent))
-    if (sent.length + quoted.length === 0) continue
-    isAnswer = true
-    left = settle(left, ask.section, [...quoted, ...sent.map(({ item }) => item)])
+    if (sent.length + quoted.length > 0) settles.push({ section: ask.section, items: [...quoted, ...sent.map(({ item }) => item)] })
   }
-  if (!isAnswer) return { text: typed, asks: { ...asks, open: [], closed: asks.open } }
-  return { text: [...answers, typed].join('\n\n'), asks: left }
+  if (settles.length > 0) return { text: [...answers, typed].join('\n\n'), settles, isForAll: false }
+  return { text: typed, settles: liveAsks(asks).map(ask => ({ section: ask.section, items: [] })), isForAll: true }
+}
+
+/** The asks once a message meant for all of these has gone in: closed, to be reopened if he wants. */
+export function closeAsks(asks: Asks, sections: string[]): Asks {
+  const isClosing = (ask: Ask) => sections.includes(ask.section)
+  return { ...asks, open: asks.open.filter(ask => !isClosing(ask)), closed: asks.open.filter(isClosing) }
 }
