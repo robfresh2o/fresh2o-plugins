@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 
 const APPLES = ['**Needs you**', '- Which apples should I buy?', '  1. Braeburn (recommended)', '  2. Russet'].join('\n')
 const FENCE = ['**Needs you**', '- What colour is the garden fence going to be?', '  1. Green', '  2. Black'].join('\n')
@@ -1424,4 +1424,91 @@ test('OK ends the offer to reopen', async ($, on) => {
   await (await band($)).press({ key: 'forget' })
   expect(await labels(await band($))).toEqual([])
   expect(await isOpen($, APPLES)).toBe(false)
+})
+
+describe("the sidebar's waiting mark", () => {
+  /** The desktop app beneath the plugin: it refuses while `app.isWorking`, and keeps the order of things. */
+  function desktop(on: any) {
+    const app = { isWorking: false }
+    const log: string[] = []
+    /** How many prompts had gone when each call came. */
+    const sentBefore: number[] = []
+    const kit = engine(on)
+    const clock = mock.clock(on)
+    on('mcp.call', (_$: unknown, e: any) => {
+      sentBefore.push(kit.submitted.length)
+      log.push(`${e.server} ${e.tool} ${JSON.stringify(e.args)}${app.isWorking ? ' refused' : ''}`)
+      return { value: { content: [], isError: app.isWorking } }
+    })
+    return { ...kit, app, clock, log, sentBefore }
+  }
+  const MARK = 'ccd_sidebar mark_completed {"session_id":"self"}'
+
+  test('goes as an answer is pressed, before it is sent', async ($, on) => {
+    const { reply, log, sentBefore, submitted } = desktop(on)
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'choice-0-1' })
+    expect(log).toEqual([MARK])
+    expect(sentBefore).toEqual([0])
+    expect(submitted).toHaveLength(1)
+  })
+
+  test('goes for Explain, and is left to the app for a typed message', async ($, on) => {
+    const { reply, log, say } = desktop(on)
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'explain-0' })
+    expect(log).toEqual([MARK])
+    await say($, 'the red ones')
+    expect(log).toEqual([MARK])
+  })
+
+  test('goes when the last question is dismissed, and not before', async ($, on) => {
+    const { reply, log } = desktop(on)
+    await reply($, THREE)
+    const ui = await band($)
+    await pressAbove(ui, 'Dismiss')
+    await pressAbove(ui, 'Dismiss')
+    expect(log).toEqual([])
+    await pressAbove(ui, 'Dismiss')
+    expect(log).toEqual([MARK])
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'dismiss' })
+    expect(log).toEqual([MARK, MARK])
+  })
+
+  test('refused while the session works, it goes once the next turn has ended', async ($, on) => {
+    const { reply, log, app, clock } = desktop(on)
+    await reply($, APPLES)
+    app.isWorking = true
+    await (await message($, APPLES)).press({ key: 'choice-0-1' })
+    app.isWorking = false
+    await reply($, 'Bought.')
+    await clock.advance(1499)
+    expect(log).toEqual([`${MARK} refused`])
+    await clock.advance(1)
+    expect(log).toEqual([`${MARK} refused`, MARK])
+    await reply($, 'Anything else can wait.')
+    await clock.advance(1500)
+    expect(log).toHaveLength(2)
+  })
+
+  test('stays when that turn has asked something new', async ($, on) => {
+    const { reply, log, app, clock } = desktop(on)
+    await reply($, APPLES)
+    app.isWorking = true
+    await (await message($, APPLES)).press({ key: 'choice-0-1' })
+    app.isWorking = false
+    await reply($, FENCE)
+    await clock.advance(1500)
+    expect(log).toEqual([`${MARK} refused`])
+  })
+
+  test('is not looked for again after it has gone', async ($, on) => {
+    const { reply, log, clock } = desktop(on)
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'choice-0-1' })
+    await reply($, 'Bought.')
+    await clock.advance(1500)
+    expect(log).toEqual([MARK])
+  })
 })

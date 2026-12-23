@@ -40,7 +40,7 @@ If one question is open, a press sends your answer. If several are, from this re
 
 **In the reply.** While a section is open, the reply holds one line in its place. Once it is settled the section is back in full, with **Reopen** under it. In VS Code and the mobile apps the reply keeps the whole box and its buttons, since the rows above the prompt may be out of sight there. **Dismiss** in that box takes away all of it.
 
-**The sidebar.** The desktop app marks a session as waiting for you when a reply ends with a question, and a Needs you section opens the reply. So the plugin adds a short instruction to the system prompt that has Claude end those replies with the line `Over to you?`, and hides that line when it draws the reply. You will still see it in a copied or exported transcript.
+**The sidebar.** The desktop app marks a session as waiting for you when a reply ends with a question, and a Needs you section opens the reply. So the plugin adds a short instruction to the system prompt that has Claude end those replies with the line `Over to you?`, and hides that line when it draws the reply. You will still see it in a copied or exported transcript. The app takes the mark off by itself only for a message you type, so when you press an answer, or dismiss the last question, the plugin marks the session as completed for you.
 
 The plugin makes no model calls of its own. For it to do anything, Claude has to write the section, so add something like this to your `~/.claude/CLAUDE.md`:
 
