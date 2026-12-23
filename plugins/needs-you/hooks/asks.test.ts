@@ -744,14 +744,14 @@ describe('above the prompt', () => {
   })
 
   for (const [length, isCut] of [[240, false], [241, true]] as const) {
-    test(`a question of ${length} characters is ${isCut ? 'cut to the sentences that ask' : 'drawn whole'}`, async ($, on) => {
+    test(`a question of ${length} characters is ${isCut ? 'cut to how it opens and what it asks' : 'drawn whole'}`, async ($, on) => {
       const { reply } = engine(on)
       const asks = 'Shall I ship `it`? See [the plan](https://example.com/a?b=c). **Now** or later?'
       const plain = 'Shall I ship it? See the plan. Now or later?'
-      const context = `${'x'.repeat(length - plain.length - 2)}. `
+      const context = `It is late. ${'x'.repeat(length - plain.length - 14)}. `
       await reply($, `**Needs you**\n- ${context}${asks}\n  1. Now\n  2. Later`)
       await reply($, 'CI is green.')
-      expect(await words(await band($))).toContain(isCut ? '… Shall I ship it? Now or later?' : context + plain)
+      expect(await words(await band($))).toContain(isCut ? `${context}… Shall I ship it? Now or later?` : context + plain)
     })
   }
 
@@ -784,11 +784,12 @@ describe('above the prompt', () => {
     await reply($, 'CI is green.')
     const ui = await band($)
     const markdown = async () => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
-    expect(await words(ui)).toContain('… Shall I clear it?')
+    const cut = `${'The build is slow because of the cache. '.repeat(5)}… Shall I clear it?`
+    expect(await words(ui)).toContain(cut)
     expect(await markdown()).toEqual([])
     await pressAbove(ui, 'More')
     expect(await markdown()).toEqual([`- ${context}Shall I clear it?`, 'It takes a minute.'])
-    expect(await words(ui)).not.toContain('… Shall I clear it?')
+    expect(await words(ui)).not.toContain(cut)
     await pressAbove(ui, 'Less')
     expect(await markdown()).toEqual([])
     await pressAbove(ui, 'More')

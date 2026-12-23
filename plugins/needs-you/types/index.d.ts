@@ -9,6 +9,8 @@ export type Ask = {
   picks: Record<string, number>
   /** The items Rob has asked to have explained, until the next reply. */
   explaining: number[]
+  /** The items of older sections that this one asks again in other words, taken off the screen for it. */
+  replaced?: Array<{ section: string; item: number }>
 }
 
 export type Asks = {

@@ -16,21 +16,26 @@
  * the session is resumed. They are drawn above the prompt, where no reply can push them up, and the
  * reply they came from holds a line in their place until they are settled.
  *
- * `section.ts` reads the reply, `asks.ts` keeps what is open. No model is called.
+ * `section.ts` reads the reply, `asks.ts` keeps what is open, and `repeats.ts` has a small model say whether
+ * a new ask puts an open one again in other words. That is the only model call.
  */
 
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, isOpen, live, move, openItems, picksIn, recommendedIn, turnTo, withAsk, withMessage } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, earlierThan, isOpen, live, move, openItems, picksIn, recommendedIn, turnTo, withAsk, withMessage, withReplaced, withReplacedBack } from './asks'
 import type { Answer } from './asks'
-import { CLOSER, briefly, choiceLine, isCut, isNumbered, readSection, split, wholly, withoutCloser } from './section'
+import { JUDGE, REPEATS, judgePrompt, repeatsIn } from './repeats'
+import { CLOSER, briefly, choiceLine, isCut, isNumbered, isAsking, listIn, readSection, split, wholly, withoutCloser } from './section'
 import type { Item } from './section'
 
 const ref = { plugin: 'needs-you', key: 'asks' } as const
 
 /** The Status key's body colour, `BODY` in the deck's `plugin/tools/export_faces.py`. */
 const BODY = '#d77757'
+
+/** The most lines of a list drawn above the prompt before More, which is what twelve rows leave room for. */
+const MOST_LINES = 6
 
 /** The columns the creature takes beside a question above the prompt, its gap included. */
 const FIGURE_COLUMNS = 8
@@ -48,7 +53,9 @@ ${CLOSER}
 
 The plugin hides that line from the user. The app reads it to mark the session as waiting for them. Leave it out of every other reply, and do not mention it.
 
-When you put a question again that is still unanswered, repeat it and its choices word for word, after "Still open:" if you like, so that the plugin replaces the earlier one instead of showing both.`
+When you put a question again that is still unanswered, repeat it and its choices word for word, after "Still open:" if you like, so that the plugin replaces the earlier one instead of showing both.
+
+The plugin turns a numbered list under a question into buttons, one for each answer. So put steps to follow under a line that says what to do and doesn't end in "?".`
 
 /**
  * The creature, transcribed cell for cell from `cells()` in the deck's `plugin/tools/export_faces.py`.
@@ -228,6 +235,33 @@ async function dismiss($: EngineInterface, change: (asks: Asks) => Asks): Promis
   dot.isOwed = await clearDot($)
 }
 
+/** How long the model has to say whether a new ask repeats an open one. */
+const JUDGE_MS = 20000
+
+/**
+ * Takes off the screen what a new section asks again in other words. Away from the turn, so that nothing
+ * waits for it. When the model can't be asked, or doesn't answer, every ask stays.
+ */
+async function replaceRepeats($: EngineInterface, section: string): Promise<void> {
+  const earlier = earlierThan(await readAsks($), section)
+  if (earlier.length === 0) return
+  try {
+    const answer = await $.model.complete({ model: 'haiku', system: JUDGE, prompt: judgePrompt(earlier.map(({ text }) => text), section), schema: REPEATS, timeoutMs: JUDGE_MS })
+    if (!answer.isAnswered) return
+    const repeats = repeatsIn(answer.text, earlier.length).flatMap(place => earlier[place] ?? [])
+    if (repeats.length > 0) await changeAsks($, asks => withReplaced(asks, section, repeats))
+  } catch {
+    // The person's settings don't allow the model.
+  }
+}
+
+/** What Explain says ahead of the item. Only a decision is something to decide. */
+const EXPLAIN: Record<Item['kind'], string> = {
+  decision: "Can you explain this more simply before I answer it? I haven't decided yet.",
+  question: "Can you explain this more simply before I answer it? This isn't my answer.",
+  action: "Can you explain this more simply? I'm not sure what I need to do, and I haven't done it yet.",
+}
+
 /** Asks Claude to say more about one item, which stays open. */
 async function explain($: EngineInterface, section: string, place: number): Promise<void> {
   const mark = (asks: Asks, isExplaining: boolean): Asks => ({
@@ -241,7 +275,8 @@ async function explain($: EngineInterface, section: string, place: number): Prom
     return ask === undefined || !isOpen(ask, place) || ask.explaining.includes(place) ? null : mark(asks, true)
   })
   if (!isAsked) return
-  const isIn = await submit($, `Can you explain this more simply before I answer it? I haven't decided yet.\n\n${readSection(section).items[place]?.question ?? ''}`)
+  const item = readSection(section).items[place]
+  const isIn = await submit($, `${EXPLAIN[item?.kind ?? 'action']}\n\n${item?.question ?? ''}`)
   if (!isIn) await changeAsks($, asks => mark(asks, false))
 }
 
@@ -281,6 +316,7 @@ export const register: Register = on => {
       // The app marks a turn that failed, or that ends on a question, and those marks are new.
       if (e.reason === 'answer' && !endsAsking(result.text)) $.clock.after(REST_MS, () => void clearDot($))
     }
+    if (found !== null && earlierThan(await readAsks($), found.section).length > 0) $.clock.after(0, () => void replaceRepeats($, found.section))
     return result
   })
 
@@ -373,6 +409,7 @@ export const register: Register = on => {
     }
     const { answers, footer } = controls($, e, open, ask => `${keyOf(ask.section)}-`, onward)
     const { intro } = readSection(section)
+    const list = listIn(item)
     const { Markdown } = $.ui.resolve(e)
     return (
       <Box flexDirection="row" columnGap={2}>
@@ -397,10 +434,18 @@ export const register: Register = on => {
                 ))}
               </Box>
             ) : null}
+            {!isFull && list.length > 0 ? (
+              <Box flexDirection="column">
+                {list.slice(0, MOST_LINES).map((line, i) => (
+                  <Text key={`line-${i}`} maxLines={1}>{line}</Text>
+                ))}
+                {list.length > MOST_LINES ? <Text dimColor>{`and ${list.length - MOST_LINES} more`}</Text> : null}
+              </Box>
+            ) : null}
           </Box>
           <Box flexDirection="column" rowGap="md">
             {answers(shown.ask, item, shown.item)}
-            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+            {footer(shown.ask, `${keyOf(section)}-dismiss-${shown.item}`, () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
           </Box>
         </Box>
       </Box>
@@ -489,7 +534,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
           )
         })}
         {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
-        {item.kind === 'action' ? null : (
+        {item.kind === 'action' && !isAsking(item) ? null : (
           <Button
             key={`${keys}other-${place}`}
             label={item.kind === 'decision' ? 'Something else' : 'Answer'}
@@ -506,7 +551,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     )
   }
 
-  const footer = (dismissKey: string, onDismiss: () => Promise<void>) => (
+  const footer = (ask: Ask, dismissKey: string, onDismiss: () => Promise<void>) => (
     <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
       {picked.length > 0 ? (
         <Button
@@ -520,6 +565,14 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
         <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
       ) : null}
       <Button key={dismissKey} label="Dismiss" plain onPress={onDismiss} />
+      {ask.replaced !== undefined && ask.replaced.length > 0 ? (
+        <Button
+          key={`${keysOf(ask)}replaced`}
+          label={ask.replaced.length === 1 ? 'Show the earlier one this replaced' : `Show the ${ask.replaced.length} earlier ones this replaced`}
+          plain
+          onPress={() => changeAsks($, now => withReplacedBack(now, ask.section))}
+        />
+      ) : null}
       {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
     </Box>
   )
@@ -579,7 +632,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
         {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {briefly(item)}</Text>))}
-        {footer('dismiss', () => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
+        {footer(ask, 'dismiss', () => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
   }
