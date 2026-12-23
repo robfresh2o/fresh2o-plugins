@@ -23,8 +23,8 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, earlierThan, isOpen, live, move, openItems, picksIn, recommendedIn, turnTo, withAsk, withMessage, withReplaced, withReplacedBack } from './asks'
-import type { Answer } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, recommendedIn, replacedBy, turnTo, withAsk, withMessage, withReplaced, withReplacedBack } from './asks'
+import type { Answer, Waiting } from './asks'
 import { JUDGE, REPEATS, judgePrompt, repeatsIn } from './repeats'
 import { CLOSER, briefly, choiceLine, isCut, isNumbered, isAsking, listIn, readSection, split, wholly, withoutCloser } from './section'
 import type { Item } from './section'
@@ -36,6 +36,9 @@ const BODY = '#d77757'
 
 /** The most lines of a list drawn above the prompt before More, which is what twelve rows leave room for. */
 const MOST_LINES = 6
+
+/** The lines a question has above the prompt before More. */
+const QUESTION_LINES = 3
 
 /** The columns the creature takes beside a question above the prompt, its gap included. */
 const FIGURE_COLUMNS = 8
@@ -243,13 +246,20 @@ const JUDGE_MS = 20000
  * waits for it. When the model can't be asked, or doesn't answer, every ask stays.
  */
 async function replaceRepeats($: EngineInterface, section: string): Promise<void> {
-  const earlier = earlierThan(await readAsks($), section)
-  if (earlier.length === 0) return
+  const asks = await readAsks($)
+  const earlier = earlierThan(asks, section)
+  const fresh = freshIn(asks, section)
+  if (earlier.length === 0 || fresh.length === 0) return
+  const textOf = ({ text }: Waiting) => text
   try {
-    const answer = await $.model.complete({ model: 'haiku', system: JUDGE, prompt: judgePrompt(earlier.map(({ text }) => text), section), schema: REPEATS, timeoutMs: JUDGE_MS })
+    const answer = await $.model.complete({ model: 'haiku', system: JUDGE, prompt: judgePrompt(earlier.map(textOf), fresh.map(textOf)), schema: REPEATS, timeoutMs: JUDGE_MS })
     if (!answer.isAnswered) return
-    const repeats = repeatsIn(answer.text, earlier.length).flatMap(place => earlier[place] ?? [])
-    if (repeats.length > 0) await changeAsks($, asks => withReplaced(asks, section, repeats))
+    const repeats = repeatsIn(answer.text, earlier.length, fresh.length).flatMap(pair => {
+      const one = earlier[pair.earlier]
+      const by = fresh[pair.fresh]
+      return one === undefined || by === undefined ? [] : [{ by: by.item, section: one.section, item: one.item }]
+    })
+    if (repeats.length > 0) await changeAsks($, now => withReplaced(now, section, repeats))
   } catch {
     // The person's settings don't allow the model.
   }
@@ -410,6 +420,7 @@ export const register: Register = on => {
     const { answers, footer } = controls($, e, open, ask => `${keyOf(ask.section)}-`, onward)
     const { intro } = readSection(section)
     const list = listIn(item)
+    const columns = e.props.bodyColumns - FIGURE_COLUMNS
     const { Markdown } = $.ui.resolve(e)
     return (
       <Box flexDirection="row" columnGap={2}>
@@ -421,11 +432,11 @@ export const register: Register = on => {
               {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
               {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
               {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
-              {isCut(intro, item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
+              {isCut(intro, item, columns, QUESTION_LINES) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
               <Button key="fold" label="Hide" plain onPress={fold} />
             </Box>
             {isFull && intro ? <Markdown text={intro} /> : null}
-            {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
+            {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={QUESTION_LINES}>{briefly(item, columns, QUESTION_LINES)}</Text>}
             {isFull && item.note ? <Markdown text={item.note} /> : null}
             {!isFull && isNumbered(item) ? (
               <Box flexDirection="column">
@@ -445,7 +456,7 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="column" rowGap="md">
             {answers(shown.ask, item, shown.item)}
-            {footer(shown.ask, `${keyOf(section)}-dismiss-${shown.item}`, () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
           </Box>
         </Box>
       </Box>
@@ -520,6 +531,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     const numbered = isNumbered(item)
     const held = ask.picks[String(place)]
     const keys = keysOf(ask)
+    const replaced = replacedBy(ask, place).length
     return (
       <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md">
         {item.choices.map((choice, c) => {
@@ -547,11 +559,19 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
           />
         )}
         {ask.explaining.includes(place) ? <Text dimColor>Asked for more</Text> : <Button key={`${keys}explain-${place}`} label="Explain" plain onPress={() => explain($, ask.section, place)} />}
+        {replaced > 0 ? (
+          <Button
+            key={`${keys}replaced-${place}`}
+            label={replaced === 1 ? 'Show the earlier one this replaced' : `Show the ${replaced} earlier ones this replaced`}
+            plain
+            onPress={() => changeAsks($, now => withReplacedBack(now, ask.section, place))}
+          />
+        ) : null}
       </Box>
     )
   }
 
-  const footer = (ask: Ask, dismissKey: string, onDismiss: () => Promise<void>) => (
+  const footer = (dismissKey: string, onDismiss: () => Promise<void>) => (
     <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
       {picked.length > 0 ? (
         <Button
@@ -565,14 +585,6 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
         <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
       ) : null}
       <Button key={dismissKey} label="Dismiss" plain onPress={onDismiss} />
-      {ask.replaced !== undefined && ask.replaced.length > 0 ? (
-        <Button
-          key={`${keysOf(ask)}replaced`}
-          label={ask.replaced.length === 1 ? 'Show the earlier one this replaced' : `Show the ${ask.replaced.length} earlier ones this replaced`}
-          plain
-          onPress={() => changeAsks($, now => withReplacedBack(now, ask.section))}
-        />
-      ) : null}
       {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
     </Box>
   )
@@ -632,7 +644,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
         {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {briefly(item)}</Text>))}
-        {footer(ask, 'dismiss', () => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
+        {footer('dismiss', () => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
   }

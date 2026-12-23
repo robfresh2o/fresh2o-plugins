@@ -9,9 +9,11 @@ export type Ask = {
   picks: Record<string, number>
   /** The items Rob has asked to have explained, until the next reply. */
   explaining: number[]
-  /** The items of older sections that this one asks again in other words, taken off the screen for it. */
-  replaced?: Array<{ section: string; item: number }>
+  /** The items of older sections taken off the screen because the item `by` asks them again in other words. Oldest first. */
+  replaced?: Replaced[]
 }
+
+export type Replaced = { by: number; section: string; item: number }
 
 export type Asks = {
   /** Oldest first. */

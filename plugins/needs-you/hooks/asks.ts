@@ -1,6 +1,6 @@
 /** What is still open, kept with the conversation, and the changes made to it. */
 
-import type { Ask, Asks } from '../types'
+import type { Ask, Asks, Replaced } from '../types'
 import { isSame, readSection } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
@@ -73,14 +73,12 @@ export function move(asks: Asks, section: string, items: number[], to: 'sending'
     const sending = ask.sending.filter(item => !places.includes(item))
     if (to === 'open') return { ...ask, sending }
     if (to === 'sending') return { ...ask, sending: [...sending, ...places] }
-    return { ...ask, sending, done: [...ask.done.filter(item => !places.includes(item)), ...places] }
+    // What a settled item replaced is settled with it.
+    const replaced = (ask.replaced ?? []).filter(({ by }) => !places.includes(by))
+    return withReplacedAs({ ...ask, sending, done: [...ask.done.filter(item => !places.includes(item)), ...places] }, replaced)
   }
   const isLeft = (ask: Ask) => ask.done.length < readSection(ask.section).items.length
   return { ...asks, open: asks.open.map(moved).filter(isLeft), closed: asks.closed.map(moved).filter(isLeft) }
-}
-
-function withoutReplaced({ replaced: _, ...ask }: Ask): Ask {
-  return ask
 }
 
 /**
@@ -99,9 +97,15 @@ export function withAsk(asks: Asks, section: string): Asks {
       readSection(ask.section).items.flatMap((one, i) => (ask.sending.includes(i) && isSame(one, item) ? [{ place, choice: ask.picks[String(i)] }] : [])),
     ),
   )
-  // What an ask had replaced goes with it to the one that asks it again.
-  const isAgain = (ask: Ask) => readSection(ask.section).items.some(item => fresh.some(one => isSame(one, item)))
-  const replaced = asks.open.filter(isAgain).flatMap(ask => ask.replaced ?? [])
+  // What an item had replaced goes on to the one that asks it again.
+  const replaced = asks.open.flatMap(ask => {
+    const { items } = readSection(ask.section)
+    return (ask.replaced ?? []).flatMap(one => {
+      const item = items[one.by]
+      const by = item === undefined ? -1 : fresh.findIndex(other => isSame(other, item))
+      return by === -1 ? [] : [{ ...one, by }]
+    })
+  })
   const ask: Ask = {
     section,
     done: [],
@@ -113,51 +117,84 @@ export function withAsk(asks: Asks, section: string): Asks {
   // What he has turned to stays, since he may be reading it above the prompt as the reply lands.
   return {
     ...older,
-    open: [...older.open.map(one => ({ ...(isAgain(one) ? withoutReplaced(one) : one), explaining: [] })), ask].slice(-MOST_OPEN),
+    open: [...older.open.map(one => ({ ...one, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
     isFolded: false,
   }
 }
 
-/** An item still waiting for Rob in a box older than this section, with no pick made on it. */
-export type Earlier = { section: string; item: number; text: string }
+/** An item still waiting for Rob, with what the model is told of it. */
+export type Waiting = { section: string; item: number; text: string }
+
+function waitingIn(ask: Ask): Waiting[] {
+  const { intro, items } = readSection(ask.section)
+  return openItems(ask).map(item => ({ section: ask.section, item, text: [intro, items[item]?.text ?? ''].filter(part => part !== '').join('\n') }))
+}
+
+/** What a new section asks, while it waits. */
+export function freshIn(asks: Asks, section: string): Waiting[] {
+  return asks.open.filter(ask => ask.section === section).flatMap(waitingIn)
+}
 
 /** What a new section may be asking again. A pick is an answer half given, so those stay whatever the section says. */
-export function earlierThan(asks: Asks, section: string): Earlier[] {
+export function earlierThan(asks: Asks, section: string): Waiting[] {
   const at = asks.open.findIndex(ask => ask.section === section)
-  return asks.open.slice(0, Math.max(0, at)).flatMap(ask => {
-    const { intro, items } = readSection(ask.section)
-    return openItems(ask)
-      .filter(item => ask.picks[String(item)] === undefined)
-      .map(item => ({ section: ask.section, item, text: [intro, items[item]?.text ?? ''].filter(part => part !== '').join('\n') }))
-  })
+  return asks.open.slice(0, Math.max(0, at)).flatMap(ask => waitingIn(ask).filter(({ item }) => ask.picks[String(item)] === undefined))
+}
+
+/** The most text kept of what was replaced. The engine keeps a value of 100,000 characters at most. */
+const MOST_REPLACED = 10000
+
+/** The asks with only the newest of what they replaced, as far as there is room. */
+function trimmed(asks: Asks): Asks {
+  let left = MOST_REPLACED
+  const trim = (ask: Ask): Ask => {
+    if (ask.replaced === undefined) return ask
+    const kept = [...ask.replaced].reverse().filter(({ section }) => (left -= section.length) >= 0).reverse()
+    return withReplacedAs(ask, kept)
+  }
+  return { ...asks, open: [...asks.open].reverse().map(trim).reverse() }
+}
+
+function withReplacedAs({ replaced: _, ...ask }: Ask, replaced: Replaced[]): Ask {
+  return replaced.length === 0 ? ask : { ...ask, replaced }
+}
+
+/** What an item replaced. */
+export function replacedBy(ask: Ask, item: number): Replaced[] {
+  return (ask.replaced ?? []).filter(({ by }) => by === item)
 }
 
 /**
- * The asks once these earlier items are known to be asked again by the section. They go, and the
- * section keeps their places, with those they had replaced themselves, so that Rob can have them back. Null
- * when he has dealt with the section or with all of them meanwhile.
+ * The asks once these earlier items are known to be asked again, each by one item of the section. They go,
+ * and that item keeps their places, with those they had replaced themselves, so that Rob can have them back.
+ * Only what still waits counts, on both sides, since he may have dealt with either meanwhile. Null when
+ * nothing is left to do.
  */
-export function withReplaced(asks: Asks, section: string, repeats: Earlier[]): Asks | null {
-  const still = earlierThan(asks, section).filter(one => repeats.some(repeat => repeat.section === one.section && repeat.item === one.item))
+export function withReplaced(asks: Asks, section: string, repeats: Replaced[]): Asks | null {
+  const fresh = freshIn(asks, section)
+  const earlier = earlierThan(asks, section)
+  const still = repeats.filter(one => fresh.some(({ item }) => item === one.by) && earlier.some(({ section, item }) => section === one.section && item === one.item))
   if (still.length === 0) return null
-  const isFrom = (ask: Ask) => still.some(one => one.section === ask.section)
-  const from = asks.open.filter(isFrom).flatMap(ask => ask.replaced ?? [])
-  const replaced = [...from, ...still.map(({ section, item }) => ({ section, item }))]
+  const replaced = still.flatMap(one => {
+    const ask = asks.open.find(ask => ask.section === one.section)
+    return [...(ask === undefined ? [] : replacedBy(ask, one.item)).map(older => ({ ...older, by: one.by })), one]
+  })
   const settled = still.reduce((now, one) => move(now, one.section, [one.item], 'done'), asks)
-  return {
+  return trimmed({
     ...settled,
-    open: settled.open.map(ask => (ask.section === section ? { ...ask, replaced: [...(ask.replaced ?? []), ...replaced] } : isFrom(ask) ? withoutReplaced(ask) : ask)),
-  }
+    open: settled.open.map(ask => (ask.section === section ? withReplacedAs(ask, [...(ask.replaced ?? []), ...replaced.filter(one => one.section !== section)]) : ask)),
+  })
 }
 
-/** The asks with everything this section replaced open again, ahead of it. */
-export function withReplacedBack(asks: Asks, section: string): Asks | null {
-  const back = asks.open.find(ask => ask.section === section)?.replaced ?? []
+/** The asks with everything this item replaced open again, ahead of the rest. */
+export function withReplacedBack(asks: Asks, section: string, by: number): Asks | null {
+  const from = asks.open.find(ask => ask.section === section)
+  const back = from === undefined ? [] : replacedBy(from, by)
   if (back.length === 0) return null
   const itemsOf = (one: string) => back.filter(({ section }) => section === one).map(({ item }) => item)
   const open = asks.open.map((ask): Ask => ({
-    ...(ask.section === section ? withoutReplaced(ask) : ask),
+    ...(ask === from ? withReplacedAs(ask, (ask.replaced ?? []).filter(one => one.by !== by)) : ask),
     done: ask.done.filter(item => !itemsOf(ask.section).includes(item)),
   }))
   const gone = [...new Set(back.map(({ section }) => section))].filter(one => !asks.open.some(ask => ask.section === one))
@@ -205,9 +242,10 @@ export function withMessage(asks: Asks, typed: string): { text: string; settles:
   const settles: Settled[] = []
   for (const ask of asks.open) {
     const { items } = readSection(ask.section)
+    // He may be answering a question in the words it had before it was asked again.
     const quoted = openItems(ask).filter(place => {
-      const question = items[place]?.question ?? ''
-      return question !== '' && flat.includes(question)
+      const before = replacedBy(ask, place).map(one => readSection(one.section).items[one.item])
+      return [items[place], ...before].some(item => item !== undefined && item.question !== '' && flat.includes(item.question))
     })
     // A question he quotes and then answers in words is answered by the words, not by a pick.
     const sent = picksIn(ask).filter(({ item }) => !quoted.includes(item))
