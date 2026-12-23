@@ -144,11 +144,49 @@ async function changeAsks($: EngineInterface, change: (asks: Asks) => Asks | nul
   return false
 }
 
+/** How long after a turn ends the app takes its session as at rest. */
+const REST_MS = 1500
+
+/** How long an answer waits for the app to take its mark off. The answer matters and the mark does not. */
+const DOT_MS = 1000
+
+/** A mark the app would not take off, because the session was working. `turn.complete` tries once more. */
+const dot = { isOwed: false }
+
+/**
+ * Takes the waiting mark off this session in the desktop app's sidebar once nothing is open, as "Mark
+ * as completed" on its row does. The app does that by itself only for a message it records as
+ * typed, and it records what a mod submits as the mod's (engine 2.1.354, December 2026). It
+ * settles the question that stands and no later one. Says whether the mark is still owed: the app
+ * refuses while the session works.
+ */
+async function clearDot($: EngineInterface): Promise<boolean> {
+  if (live((await readAsks($)).open).length > 0) return false
+  try {
+    const late = $.clock.sleep(DOT_MS).then(() => ({ isError: true }))
+    return (await Promise.race([$.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' }), late])).isError
+  } catch {
+    // Not in the desktop app, which is the only one with the mark.
+    return false
+  }
+}
+
+/** Whether the desktop app takes this reply for a question: a "?" in its last two lines. It marks those itself. */
+function endsAsking(text: string): boolean {
+  return text.split('\n').filter(line => line.trim() !== '').slice(-2).some(line => /\?[*_`)"']*(\s|$)/.test(line))
+}
+
 /** Submits as Rob, and says whether it went in. It waits for a turn under way to end first. */
 async function submit($: EngineInterface, text: string): Promise<boolean> {
+  // Before it goes, since the session works from then on. An answer pressed while it already works
+  // waits for that turn to end, so the mark is then for the end of the turn the answer starts.
+  const isOwed = await clearDot($)
   try {
     const sent = await $.prompt.submit({ text, asUser: true })
-    if (sent.drop === undefined) return true
+    if (sent.drop === undefined) {
+      dot.isOwed = isOwed
+      return true
+    }
   } catch {
     // Refused all the same, and told below.
   }
@@ -182,6 +220,12 @@ async function send($: EngineInterface, sections: string[], choose: (ask: Ask) =
   const rest = left > 0 ? `\n\n(I haven't answered the other ${left === 1 ? 'question' : `${left} questions`} yet.)` : ''
   const isIn = await submit($, sent.map(({ section, answers }) => answersFor(section, answers)).join('\n\n') + rest)
   await changeAsks($, asks => sent.reduce((now, { section, answers }) => move(now, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'), asks))
+}
+
+/** Dismisses, and takes the mark off when nothing is left to wait for. */
+async function dismiss($: EngineInterface, change: (asks: Asks) => Asks): Promise<void> {
+  await changeAsks($, change)
+  dot.isOwed = await clearDot($)
 }
 
 /** Asks Claude to say more about one item, which stays open. */
@@ -232,6 +276,11 @@ export const register: Register = on => {
       if (asks.open.length === 0) return null
       return { ...asks, open: asks.open.map(ask => ({ ...ask, explaining: [] })) }
     })
+    if (dot.isOwed) {
+      dot.isOwed = false
+      // The app marks a turn that failed, or that ends on a question, and those marks are new.
+      if (e.reason === 'answer' && !endsAsking(result.text)) $.clock.after(REST_MS, () => void clearDot($))
+    }
     return result
   })
 
@@ -351,7 +400,7 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="column" rowGap="md">
             {answers(shown.ask, item, shown.item)}
-            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => changeAsks($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
           </Box>
         </Box>
       </Box>
@@ -457,7 +506,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     )
   }
 
-  const footer = (dismissKey: string, dismiss: () => Promise<boolean>) => (
+  const footer = (dismissKey: string, onDismiss: () => Promise<void>) => (
     <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
       {picked.length > 0 ? (
         <Button
@@ -470,7 +519,7 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
       {decisions.length > 1 && asks.flatMap(recommendedIn).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
         <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
       ) : null}
-      <Button key={dismissKey} label="Dismiss" plain onPress={dismiss} />
+      <Button key={dismissKey} label="Dismiss" plain onPress={onDismiss} />
       {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
     </Box>
   )
@@ -530,7 +579,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       <Box flexDirection="column" rowGap="lg">
         {intro ? <Markdown text={intro} /> : null}
         {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {briefly(item)}</Text>))}
-        {footer('dismiss', () => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
+        {footer('dismiss', () => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
       </Box>
     )
   }
