@@ -5,9 +5,12 @@
  * answer from it, every ask stays.
  */
 
+export const JUDGE_MODEL = 'sonnet'
+
 /**
- * Said with every call. Having it say why first is what keeps it from joining "Merge the login fix?" and
- * "Merge it?": without that, Haiku 5.5 did so three times in four (December 2026).
+ * Said with every call. In December 2026 Sonnet 5.6 joined none of 24 pairs of like but different requests,
+ * tried four times each. Haiku 5.5 took "Merge it?" for "Merge the login fix into main?" every time, and
+ * missed plain repeats. Try both again before changing the words or the model.
  */
 export const JUDGE = `An assistant working for one person sometimes needs something from them: a decision, an answer, or something they must do. Each request stays on their screen until they deal with it. You are given the requests on the screen (EARLIER, numbered) and the ones the assistant has just made (NEW, numbered). Find each EARLIER request that a NEW one puts again, so that the person doesn't see it twice.
 

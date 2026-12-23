@@ -145,7 +145,7 @@ const ENDS_QUESTION = /\?[*_`)"']*(\s|$)/
  * offers something ("Which…", "Shall I…") has answers under it whatever they start with, and so has
  * one with a recommendation.
  */
-const FIRST_STEP = /^[*_"'`]*(go to|click|tap|press)\b/i
+const FIRST_STEP = /^[*_"'`]*(go to|open|click|tap|press)\b/i
 const LATER_STEP = /^[*_"'`]*(click|tap|press|type|select|scroll|paste|look|check|find|choose|enter)\b/i
 const OFFERS = /\b(which|what|how|should|shall|would|want|prefer)\b/i
 

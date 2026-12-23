@@ -25,7 +25,7 @@ import type { EngineInterface, Register, RenderInput } from 'claude-code'
 import type { Ask, Asks } from '../types'
 import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, recommendedIn, replacedBy, turnTo, withAsk, withMessage, withReplaced, withReplacedBack } from './asks'
 import type { Answer, Waiting } from './asks'
-import { JUDGE, REPEATS, judgePrompt, repeatsIn } from './repeats'
+import { JUDGE, JUDGE_MODEL, REPEATS, judgePrompt, repeatsIn } from './repeats'
 import { CLOSER, briefly, choiceLine, isCut, isNumbered, isAsking, listIn, readSection, split, wholly, withoutCloser } from './section'
 import type { Item } from './section'
 
@@ -252,7 +252,7 @@ async function replaceRepeats($: EngineInterface, section: string): Promise<void
   if (earlier.length === 0 || fresh.length === 0) return
   const textOf = ({ text }: Waiting) => text
   try {
-    const answer = await $.model.complete({ model: 'haiku', system: JUDGE, prompt: judgePrompt(earlier.map(textOf), fresh.map(textOf)), schema: REPEATS, timeoutMs: JUDGE_MS })
+    const answer = await $.model.complete({ model: JUDGE_MODEL, system: JUDGE, prompt: judgePrompt(earlier.map(textOf), fresh.map(textOf)), schema: REPEATS, timeoutMs: JUDGE_MS })
     if (!answer.isAnswered) return
     const repeats = repeatsIn(answer.text, earlier.length, fresh.length).flatMap(pair => {
       const one = earlier[pair.earlier]

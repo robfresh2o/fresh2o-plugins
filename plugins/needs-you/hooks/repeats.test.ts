@@ -145,7 +145,7 @@ describe('a question asked again in other words', () => {
     expect(asked).toHaveLength(0)
     await reply($, RESTART[1]!)
     expect(asked).toHaveLength(1)
-    expect(asked[0].model).toBe('haiku')
+    expect(asked[0].model).toBe('sonnet')
     expect(asked[0].timeoutMs).toBe(20000)
     expect(asked[0].system).toContain('A request wrongly taken off the screen is lost')
     expect(asked[0].schema.required).toEqual(['why', 'repeats'])
@@ -248,6 +248,66 @@ describe('what a question replaced', () => {
     expect(await words(ui)).toContain('Which figs?')
     expect(await labels(ui)).not.toContain('Reopen')
     expect(await labels(ui)).not.toContain('Next')
+  })
+
+  for (const second of ['- The docs change is green. Merge it?', 'The docs change is green.\n- Merge it?']) {
+    test(`does not go with another question that holds its old words: ${second}`, async ($, on) => {
+      const { reply, judge } = engine(on)
+      const yesNo = '\n  1. Yes (recommended)\n  2. No'
+      await reply($, `**Needs you**\nThe login fix is ready.\n- Merge it?${yesNo}`)
+      judge.says = SAME
+      await reply($, `**Needs you**\n- Merge the login fix into main?${yesNo}`)
+      judge.says = NONE
+      await reply($, `**Needs you**\n${second}${yesNo}`)
+      expect(await words(await band($))).toContain('1 of 2')
+      await $.prompt.submit({ text: `${second.split('- ')[1]}\nNot until Monday`, wait: false, origin: { kind: 'composer' } })
+      const ui = await band($)
+      expect(await words(ui)).toContain('Merge the login fix into main?')
+      expect(await labels(ui)).not.toContain('Next')
+    })
+  }
+
+  test('follows its question to another place, in other words and then word for word', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, TONIGHT)
+    judge.says = SAME
+    await reply($, EVENING)
+    // The pears stand first from here, so the restart is the second question of each.
+    const pears = '- Which pears?\n  1. Comice (recommended)\n  2. Conference'
+    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 2}]}'
+    await reply($, `**Needs you**\n${pears}\n- Restart it before bed?\n  1. Yes\n  2. No`)
+    const shows = async () => {
+      const ui = await band($)
+      const seen: Record<string, string | undefined> = {}
+      for (let i = 0; i < 2; i++) {
+        seen[(await words(ui)).find((text: string) => text.endsWith('?')) ?? ''] = (await labels(ui)).find((label: string) => label.startsWith('Show the'))
+        await press(ui, 'Next')
+      }
+      return seen
+    }
+    const both = { 'Which pears?': undefined, 'Restart it before bed?': 'Show the 2 earlier ones this replaced' }
+    expect(await shows()).toEqual(both)
+    judge.says = NONE
+    await reply($, `**Needs you**\n- Restart it before bed?\n  1. Yes\n  2. No\n${pears}`)
+    expect(await shows()).toEqual(both)
+  })
+
+  test('does not come back once the same words have been answered elsewhere', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, TONIGHT)
+    judge.says = SAME
+    await reply($, EVENING)
+    judge.says = NONE
+    await reply($, TONIGHT)
+    const ui = await band($)
+    while (!(await words(ui)).includes('Do you want to restart the app tonight?')) await press(ui, 'Next')
+    await press(ui, 'No')
+    await press(ui, 'Send 1 of 3')
+    const left = await band($)
+    for (let i = 0; i < 2; i++) {
+      expect(await labels(left)).not.toContain(BACK)
+      await press(left, 'Next')
+    }
   })
 
   test('comes back without what had been answered beside it', async ($, on) => {
@@ -414,6 +474,12 @@ describe('something to do is not a decision', () => {
     expect((await words(ui)).filter((text: string) => /^\d\./.test(text))).toHaveLength(5)
     await press(ui, 'Done')
     expect(submitted).toEqual(['**Check 1: do people have to confirm their address?**\nDone'])
+  })
+
+  test('steps may start by opening something', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\n- Is tracking off?\n  1. Open Settings.\n  2. Click Email.')
+    expect(await labels(await band($))).toContain('Done')
   })
 
   for (const [question, choices] of [

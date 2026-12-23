@@ -2,6 +2,7 @@
 
 import type { Ask, Asks, Replaced } from '../types'
 import { isSame, readSection } from './section'
+import type { Item } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
 export const MARKDOWN_LIMIT = 10000
@@ -73,12 +74,16 @@ export function move(asks: Asks, section: string, items: number[], to: 'sending'
     const sending = ask.sending.filter(item => !places.includes(item))
     if (to === 'open') return { ...ask, sending }
     if (to === 'sending') return { ...ask, sending: [...sending, ...places] }
-    // What a settled item replaced is settled with it.
-    const replaced = (ask.replaced ?? []).filter(({ by }) => !places.includes(by))
-    return withReplacedAs({ ...ask, sending, done: [...ask.done.filter(item => !places.includes(item)), ...places] }, replaced)
+    return { ...ask, sending, done: [...ask.done.filter(item => !places.includes(item)), ...places] }
+  }
+  // What a settled item replaced is settled with it, and so is the same question where another replaced it.
+  const kept = (ask: Ask): Ask => {
+    if (to !== 'done' || ask.replaced === undefined) return ask
+    const isWanted = ({ section, item }: Replaced) => wanted.some(one => isSame(one, readSection(section).items[item] ?? one))
+    return withReplacedAs(ask, ask.replaced.filter(one => !ask.done.includes(one.by) && !isWanted(one)))
   }
   const isLeft = (ask: Ask) => ask.done.length < readSection(ask.section).items.length
-  return { ...asks, open: asks.open.map(moved).filter(isLeft), closed: asks.closed.map(moved).filter(isLeft) }
+  return { ...asks, open: asks.open.map(moved).map(kept).filter(isLeft), closed: asks.closed.map(moved).map(kept).filter(isLeft) }
 }
 
 /**
@@ -240,13 +245,14 @@ export function withMessage(asks: Asks, typed: string): { text: string; settles:
   const flat = typed.replace(/\s+/g, ' ')
   const answers: string[] = []
   const settles: Settled[] = []
+  const isQuoted = (item: Item | undefined) => item !== undefined && item.question !== '' && flat.includes(item.question)
+  const isNow = (ask: Ask, place: number) => isQuoted(readSection(ask.section).items[place])
+  // He may be answering a question in the words it had before it was asked again. Those count only when he
+  // quotes nothing open as it now stands, since another question may hold the same words.
+  const isBefore = (ask: Ask, place: number) => replacedBy(ask, place).some(one => isQuoted(readSection(one.section).items[one.item]))
+  const isAnswering = asks.open.some(ask => openItems(ask).some(place => isNow(ask, place))) ? isNow : isBefore
   for (const ask of asks.open) {
-    const { items } = readSection(ask.section)
-    // He may be answering a question in the words it had before it was asked again.
-    const quoted = openItems(ask).filter(place => {
-      const before = replacedBy(ask, place).map(one => readSection(one.section).items[one.item])
-      return [items[place], ...before].some(item => item !== undefined && item.question !== '' && flat.includes(item.question))
-    })
+    const quoted = openItems(ask).filter(place => isAnswering(ask, place))
     // A question he quotes and then answers in words is answered by the words, not by a pick.
     const sent = picksIn(ask).filter(({ item }) => !quoted.includes(item))
     if (sent.length > 0) answers.push(answersFor(ask.section, sent))
