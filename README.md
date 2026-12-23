@@ -34,7 +34,7 @@ When Claude needs something from you, such as a decision, an approval or a comma
 
 If the section holds one question, a press sends your answer. If it holds several, your presses collect: send the ones you have made and come back to the rest, or type a message and they go with it. **Accept all recommended** answers every question at once.
 
-**Staying open.** An ask stays open until you answer it, dismiss it or type a message of your own. A background task, another session or the desktop app's pull request monitor doesn't close it, and a new ask doesn't replace it unless it asks the same thing again. If your message closed something you still wanted, press **Reopen**. Open asks are saved with the conversation, so they are still there when you resume it.
+**Staying open.** An ask stays open until you answer it, dismiss it or type a message of your own. A background task, another session or the desktop app's pull request monitor doesn't close it, and a new ask doesn't replace it unless it asks the same thing again. Up to eight replies' asks are kept, and after that the oldest goes. If your message closed something you still wanted, press **Reopen**. Open asks are saved with the conversation, so they are still there when you resume it.
 
 **Finding it.** When later replies, or a long reply of its own, have pushed the box up the transcript, the open questions and their buttons show above the prompt box as well.
 

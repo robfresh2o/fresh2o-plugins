@@ -118,18 +118,51 @@ describe('several asks', () => {
     expect(await isOpen($, again)).toBe(true)
   })
 
-  // Twenty words, the first `shared` of them the same as in the other ask.
-  const words = (shared: number) =>
-    `**Needs you**\n- ${Array.from({ length: 20 }, (_, i) => `${i < shared ? 'same' : shared < 20 ? 'other' : 'same'}${i}`).join(' ')}`
-
-  for (const [shared, isRepeat] of [[10, false], [11, true]] as const) {
-    test(`an ask sharing ${shared} words of 20 is ${isRepeat ? '' : 'not '}the same ask`, async ($, on) => {
+  for (const [first, second] of [
+    ['Merge PR #7?', 'Merge PR #8?'],
+    ['Restart the Claude app.', 'Restart the Stream Deck app.'],
+    ['Delete the old staging database?', 'Delete the old staging bucket?'],
+    ['Approve the iOS release notes?', 'Approve the Android release notes?'],
+    ['Should I merge it for you now, or would you like to have a look at the deck first?', 'Should I merge it for you now, or would you like to have a look at the phone first?'],
+    ['PR 48 edits the root file, and that needs your approval before anything merges today. Approve it?', 'PR 51 edits the root file, and that needs your approval before anything merges today. Approve it?'],
+  ] as const) {
+    test(`a like but different ask leaves the earlier one open: ${second}`, async ($, on) => {
       const { reply } = engine(on)
-      await reply($, words(20))
-      await reply($, words(shared))
-      expect(await isOpen($, words(20))).toBe(!isRepeat)
+      const ask = (text: string) => `**Needs you**\n- ${text}\n  1. Yes (recommended)\n  2. No`
+      await reply($, ask(first))
+      await reply($, ask(second))
+      expect(await isOpen($, ask(first))).toBe(true)
     })
   }
+
+  // Forty words with no meaning to the mod, and an ask made of some of them.
+  const WORDS = Array.from({ length: 40 }, (_, i) => `q${String.fromCharCode(97 + Math.floor(i / 26), 97 + (i % 26))}`)
+  const ask = (length: number, swapped: number, lead = '') => `**Needs you**\n- ${lead}${[...WORDS.slice(swapped, length), ...WORDS.slice(20, 20 + swapped)].join(' ')}`
+
+  for (const [length, swapped, lead, isRepeat] of [
+    [9, 1, '', false],
+    [10, 1, '', true],
+    [20, 2, '', true],
+    [20, 3, '', false],
+    [20, 9, 'Still open: ', true],
+    [20, 10, 'Still open: ', false],
+  ] as const) {
+    test(`${swapped} new words in ${length}${lead ? ', said to be still open,' : ''} ${isRepeat ? 'are' : 'are not'} the same ask`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, ask(length, 0))
+      await reply($, ask(length, swapped, lead))
+      expect(await isOpen($, ask(length, 0))).toBe(!isRepeat)
+    })
+  }
+
+  test('answering one ask leaves the same places in another open', async ($, on) => {
+    const { reply } = engine(on)
+    const two = `${FENCE}\n- Water the plants.`
+    await reply($, two)
+    await reply($, THREE)
+    await (await message($, THREE)).press({ key: 'accept' })
+    expect(await labels(await message($, two))).toEqual(['Green', 'Black', 'Something else', 'Explain', 'Done', 'Explain', 'Dismiss'])
+  })
 
   test('keeps the eight newest', async ($, on) => {
     const { reply } = engine(on)
@@ -256,6 +289,32 @@ describe('answering part of a box', () => {
     await reply($, THREE)
     const ui = await message($, THREE)
     await Promise.allSettled([ui.press({ key: 'accept' }), ui.press({ key: 'accept' })])
+    expect(submitted).toHaveLength(1)
+  })
+
+  test('accept-all goes by the picks as they stand when it is pressed with one', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await Promise.allSettled([ui.press({ key: 'choice-0-1' }), ui.press({ key: 'accept' })])
+    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nmain'])
+  })
+
+  test('send goes by the picks as they stand when it is pressed with one', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-1' })
+    await Promise.allSettled([ui.press({ key: 'choice-1-1' }), ui.press({ key: 'send' })])
+    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nrelease'])
+  })
+
+  test('two quick presses on the last decision send once while an action is open', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    const text = `${APPLES}\n- Water the plants.`
+    await reply($, text)
+    const ui = await message($, text)
+    await Promise.allSettled([ui.press({ key: 'choice-0-0' }), ui.press({ key: 'choice-0-1' })])
     expect(submitted).toHaveLength(1)
   })
 
@@ -454,5 +513,145 @@ describe('reading a decision', () => {
     const text = '**Needs you**\nFor each of these, do you want it?\n\n1. The pace range (recommended)\n2. The briefing'
     await reply($, text)
     expect(await labels(await message($, text))).toEqual(['Answer', 'Explain', 'Dismiss'])
+  })
+})
+
+describe('a prompt that does not go in', () => {
+  /** An engine that refuses every prompt. */
+  function refusing(on: any) {
+    const toasts: string[] = []
+    const last = { text: '' }
+    on('turn.complete', () => ({ text: last.text }))
+    on('prompt.submit', () => ({ drop: 'no' }))
+    on('ui.toast', (_$: unknown, e: any) => {
+      toasts.push(e.text)
+      return { value: undefined }
+    })
+    return {
+      toasts,
+      reply: async ($: any, text: string) => {
+        last.text = text
+        await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
+      },
+    }
+  }
+
+  test('leaves the picks waiting and says so', async ($, on) => {
+    const { reply, toasts } = refusing(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-1' })
+    await ui.press({ key: 'send' })
+    expect((await ui.find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
+    expect(toasts).toEqual(['That did not reach Claude, so the question is still open.'])
+  })
+
+  test('opens an ask again when it was the only question', async ($, on) => {
+    const { reply } = refusing(on)
+    await reply($, FENCE)
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'choice-0-0' })
+    expect(await isOpen($, APPLES)).toBe(true)
+    expect(await isOpen($, FENCE)).toBe(true)
+  })
+
+  test('leaves Explain to be pressed again', async ($, on) => {
+    const { reply } = refusing(on)
+    await reply($, APPLES)
+    const ui = await message($, APPLES)
+    await ui.press({ key: 'explain-0' })
+    expect(await ui.find({ key: 'explain-0' }) !== undefined).toBe(true)
+  })
+
+  test('keeps the picks a typed message was to carry', async ($, on) => {
+    const { reply } = refusing(on)
+    await reply($, THREE)
+    await (await message($, THREE)).press({ key: 'choice-0-1' })
+    await $.prompt.submit({ text: 'and the branch?', wait: false, origin: { kind: 'composer' } })
+    expect((await (await message($, THREE)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
+  })
+
+  test('closes nothing when a typed message is refused', async ($, on) => {
+    const { reply } = refusing(on)
+    await reply($, APPLES)
+    await $.prompt.submit({ text: 'braeburn', wait: false, origin: { kind: 'composer' } })
+    expect(await isOpen($, APPLES)).toBe(true)
+    await (await message($, APPLES)).press({ key: 'dismiss' })
+    expect(await labels(await band($))).toEqual([])
+  })
+})
+
+describe('reopening', () => {
+  test('brings back what was already answered, and draws above the prompt', async ($, on) => {
+    const { reply, say } = engine(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-0' })
+    await ui.press({ key: 'send' })
+    await say($, 'hold on')
+    await (await band($)).press({ key: 'reopen' })
+    const above = await band($)
+    expect(await above.find({ key: '0-choice-0-0' })).toBe(undefined)
+    expect(await above.find({ key: '0-choice-1-0' }) !== undefined).toBe(true)
+  })
+
+  test('from the box in the transcript does the same', async ($, on) => {
+    const { reply, say } = engine(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-0' })
+    await ui.press({ key: 'send' })
+    await say($, 'hold on')
+    await (await message($, THREE)).press({ key: 'reopen' })
+    const above = await band($)
+    expect(await above.find({ key: '0-choice-0-0' })).toBe(undefined)
+    expect(await above.find({ key: '0-choice-1-0' }) !== undefined).toBe(true)
+  })
+
+  test('keeps an ask that arrives as it is pressed', async ($, on) => {
+    const { reply, say } = engine(on)
+    const race = { isOn: false }
+    on('state.get', async (_$: unknown, e: any, next: any) => {
+      if (race.isOn) {
+        race.isOn = false
+        await reply($, FENCE)
+      }
+      return next(e)
+    })
+    await reply($, APPLES)
+    await say($, 'catch me up')
+    const ui = await band($)
+    race.isOn = true
+    await ui.press({ key: 'reopen' })
+    expect(await isOpen($, FENCE)).toBe(true)
+  })
+})
+
+describe('replies the box cannot hold', () => {
+  test('an ask under more text than one element takes is drawn above the prompt', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, `${'x'.repeat(10001)}\n\n${APPLES}`)
+    expect(await labels(await band($))).toContain('Braeburn')
+  })
+
+  for (const [what, text] of [
+    ['a marker with nothing under it', '**Needs you**'],
+    ['a section longer than one element takes', `**Needs you**\n- ${'x'.repeat(10001)}`],
+  ] as const) {
+    test(`${what} opens nothing`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, text)
+      await reply($, 'Noted.')
+      expect(await labels(await band($))).toEqual([])
+    })
+  }
+
+  test('bullets in a code block at the margin stay in their item', async ($, on) => {
+    const { reply } = engine(on)
+    const text = '**Needs you**\n- Add this to compose.yaml:\n\n```yaml\n- one\n- two\n```\n- Restart it.'
+    await reply($, text)
+    const ui = await message($, text)
+    expect((await labels(ui)).filter((label: string) => label === 'Done')).toHaveLength(2)
+    expect((await ui.findAll({ type: 'Markdown' })).map((m: any) => m.text)).toEqual(['- Add this to compose.yaml:\n\n```yaml\n- one\n- two\n```', '- Restart it.'])
   })
 })

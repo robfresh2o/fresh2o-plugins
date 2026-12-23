@@ -22,7 +22,7 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { NONE, answersFor, isOpen, picksIn, settle, withAsk, withMessage } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, isOpen, picksIn, restore, settle, withAsk, withMessage } from './asks'
 import type { Answer } from './asks'
 import { CLOSER, isNumbered, readSection, split, withoutCloser } from './section'
 import type { Item } from './section'
@@ -31,9 +31,6 @@ const ref = { plugin: 'needs-you', key: 'asks' } as const
 
 /** The Status key's body colour, `BODY` in the deck's `plugin/tools/export_faces.py`. */
 const BODY = '#d77757'
-
-/** Markdown's own limit per element. A reply longer than this is left to the engine. */
-const MARKDOWN_LIMIT = 10000
 
 /**
  * What Claude is told. The desktop app marks a session as waiting on the person when the last lines
@@ -46,7 +43,9 @@ The needs-you plugin draws the **Needs you** section of a reply as a box with bu
 
 ${CLOSER}
 
-The plugin hides that line from the user. The app reads it to mark the session as waiting for them. Leave it out of every other reply, and do not mention it.`
+The plugin hides that line from the user. The app reads it to mark the session as waiting for them. Leave it out of every other reply, and do not mention it.
+
+When you put a question again that is still unanswered, open it with "Still open:", so that the plugin replaces the earlier one instead of showing both.`
 
 /**
  * The creature, transcribed cell for cell from `cells()` in the deck's `plugin/tools/export_faces.py`.
@@ -126,31 +125,48 @@ async function changeAsks($: EngineInterface, change: (asks: Asks) => Asks | nul
   return false
 }
 
-/** Sends answers as Rob's reply, once: only the press that settles the items sends. */
-async function send($: EngineInterface, section: string, answers: Answer[]): Promise<void> {
-  const left = { count: 0 }
+/**
+ * Submits as Rob, and puts the asks back as they were if the prompt did not go in, so that an answer
+ * is never shown as given when Claude has not had it.
+ */
+async function submit($: EngineInterface, text: string, before: Ask): Promise<void> {
+  const sent = await $.prompt.submit({ text, asUser: true }).catch(() => ({ drop: 'failed' }))
+  if (sent.drop === undefined) return
+  await changeAsks($, asks => restore(asks, [before]))
+  $.ui.toast('That did not reach Claude, so the question is still open.')
+}
+
+/**
+ * Sends answers as Rob's reply, once: only the press that settles the items sends. `choose` picks
+ * them from the ask as it stands, since a drawing can be a press behind.
+ */
+async function send($: EngineInterface, section: string, choose: (ask: Ask) => Answer[]): Promise<void> {
+  const taken: { before?: Ask; text: string } = { text: '' }
   const isSettled = await changeAsks($, asks => {
     const ask = asks.open.find(ask => ask.section === section)
+    const answers = ask === undefined ? [] : choose(ask)
     if (ask === undefined || answers.length === 0 || answers.some(({ item }) => !isOpen(ask, item))) return null
     const answered = answers.map(({ item }) => item)
-    left.count = readSection(section).items.filter((item, i) => item.kind !== 'action' && isOpen(ask, i) && !answered.includes(i)).length
-    return settle(asks, section, answers.map(({ item }) => item))
+    const left = readSection(section).items.filter((item, i) => item.kind !== 'action' && isOpen(ask, i) && !answered.includes(i)).length
+    taken.before = ask
+    taken.text = answersFor(section, answers) + (left > 0 ? `\n\n(I haven't answered the other ${left === 1 ? 'question' : `${left} questions`} yet.)` : '')
+    return settle(asks, section, answered)
   })
-  if (!isSettled) return
-  const rest = left.count > 0 ? `\n\n(I haven't answered the other ${left.count === 1 ? 'question' : `${left.count} questions`} yet.)` : ''
-  await $.prompt.submit({ text: answersFor(section, answers) + rest, asUser: true })
+  if (isSettled && taken.before !== undefined) await submit($, taken.text, taken.before)
 }
 
 /** Asks Claude to say more about one item, which stays open. */
 async function explain($: EngineInterface, section: string, place: number): Promise<void> {
+  const taken: { before?: Ask } = {}
   const isAsked = await changeAsks($, asks => {
     const ask = asks.open.find(ask => ask.section === section)
     if (ask === undefined || !isOpen(ask, place) || ask.explaining.includes(place)) return null
+    taken.before = ask
     return { ...asks, open: asks.open.map(one => (one === ask ? { ...ask, explaining: [...ask.explaining, place] } : one)) }
   })
   const item = readSection(section).items[place]
-  if (!isAsked || item === undefined) return
-  await $.prompt.submit({ text: `Can you explain this more simply before I answer it? I haven't decided yet.\n\n${item.question}`, asUser: true })
+  if (!isAsked || item === undefined || taken.before === undefined) return
+  await submit($, `Can you explain this more simply before I answer it? I haven't decided yet.\n\n${item.question}`, taken.before)
 }
 
 /** Presses a choice, or takes the press back. */
@@ -178,7 +194,7 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return result
     const found = split(withoutCloser(result.text))
     await changeAsks($, asks => {
-      if (found !== null) return withAsk(asks, found.section, found.after)
+      if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found)
       if (asks.open.length === 0) return null
       return { ...asks, open: asks.open.map(ask => ({ ...ask, isBuried: true, explaining: [] })) }
     })
@@ -192,12 +208,16 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined || !isFromRob(e.origin, e.text)) return next(e)
     let text = e.text
+    let before: Ask[] = []
     await changeAsks($, asks => {
       const sent = withMessage(asks, e.text)
       text = sent.text
+      before = asks.open
       return sent.asks
     })
-    return next(text === e.text ? e : { ...e, text })
+    const result = await next(text === e.text ? e : { ...e, text })
+    if (result.drop !== undefined && before.length > 0) await changeAsks($, asks => restore(asks, before))
+    return result
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -210,7 +230,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Text dimColor>Your message closed {countOf(items)}.</Text>
-          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, now => ({ ...now, open: now.closed.map(ask => ({ ...ask, isBuried: true })), closed: [] }))} />
+          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, now => ({ ...now, open: [...now.closed.map(ask => ({ ...ask, isBuried: true })), ...now.open], closed: [] }))} />
           <Button key="forget" label="OK" plain onPress={() => changeAsks($, now => ({ ...now, closed: [] }))} />
         </Box>
       )
@@ -296,7 +316,7 @@ function box($: EngineInterface, e: RenderInput, ask: Ask | undefined, section: 
                 if (asks.open.some(one => one.section === section)) return null
                 const held = asks.closed.find(one => one.section === section)
                 const fresh = { section, isBuried: true, done: [], picks: {}, explaining: [] }
-                return { ...asks, open: [...asks.open, held ?? fresh], closed: asks.closed.filter(one => one !== held) }
+                return { ...asks, open: [...asks.open, held ? { ...held, isBuried: true } : fresh], closed: asks.closed.filter(one => one !== held) }
               })
             }
           />
@@ -309,14 +329,18 @@ function box($: EngineInterface, e: RenderInput, ask: Ask | undefined, section: 
     const { intro, items } = readSection(section)
     const picked = picksIn(ask)
     const decisions = items.flatMap((item, i) => (item.kind === 'decision' && isOpen(ask, i) ? [i] : []))
-    const recommended = decisions.map(i => ({ item: i, choice: ask.picks[String(i)] ?? items[i]?.choices.findIndex(choice => choice.isRecommended) ?? -1 }))
+    // His own picks stand, and the rest take the recommended choice.
+    const recommended = (now: Ask): Answer[] =>
+      items.flatMap((item, i) =>
+        item.kind === 'decision' && isOpen(now, i) ? [{ item: i, choice: now.picks[String(i)] ?? item.choices.findIndex(choice => choice.isRecommended) }] : [],
+      )
     const openCount = items.filter((_, i) => isOpen(ask, i)).length
 
     // The last decision in the box answers at once. While others wait, a press is a pick, so that
     // Rob is not sending a message per question.
     const press = (place: number, choice: number) => {
       const isAlone = picked.length === 0 && decisions.every(i => i === place)
-      void (isAlone ? send($, section, [{ item: place, choice }]) : pick($, section, place, choice))
+      void (isAlone ? send($, section, () => [{ item: place, choice }]) : pick($, section, place, choice))
     }
 
     return (
@@ -329,14 +353,10 @@ function box($: EngineInterface, e: RenderInput, ask: Ask | undefined, section: 
               key={`${keys}send`}
               label={decisions.every(i => ask.picks[String(i)] !== undefined) ? 'Send answers' : `Send ${picked.length} of ${openCount}`}
               variant="primary"
-              onPress={async () => {
-                // The picks as they stand, not as this drawing saw them.
-                const now = (await readAsks($)).open.find(one => one.section === section)
-                if (now !== undefined) await send($, section, picksIn(now))
-              }}
+              onPress={() => send($, section, picksIn)}
             />
           ) : null}
-          {decisions.length > 1 && recommended.every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
+          {decisions.length > 1 && recommended(ask).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
             <Button key={`${keys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : 'Accept all recommended'} onPress={() => send($, section, recommended)} />
           ) : null}
           <Button key={`${keys}dismiss`} label="Dismiss" plain onPress={() => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) }))} />

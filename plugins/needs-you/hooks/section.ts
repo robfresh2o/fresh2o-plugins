@@ -56,6 +56,9 @@ function inlineAsk(line: string): string | null {
 
 export type Split = { before: string; section: string; after: string }
 
+/** The character a code fence on this line is made of, if it is one. */
+const fenceOf = (line: string) => /^\s*(`{3,}|~{3,})/.exec(line)?.[1]?.[0]
+
 const LIST_OR_INDENT = /^(\s*([-*+]|\d+[.)])\s|\s{2,}\S|\s*>|\s*(`{3,}|~{3,}))/
 const BREAK = /^(#{1,6}\s|(-{3,}|\*{3,}|_{3,})\s*$)/
 
@@ -72,7 +75,6 @@ const BREAK = /^(#{1,6}\s|(-{3,}|\*{3,}|_{3,})\s*$)/
 export function split(text: string): Split | null {
   const lines = text.split(/\r?\n/)
   const line = (i: number): string => lines[i] ?? ''
-  const fenceOf = (line: string) => /^\s*(`{3,}|~{3,})/.exec(line)?.[1]?.[0]
   let fence: string | undefined
   let at = -1
   for (let i = 0; i < lines.length; i++) {
@@ -232,20 +234,45 @@ export function readSection(section: string): { intro: string; items: Item[] } {
   if (first === -1) return { intro: '', items: section === '' ? [] : [itemOf(lines)] }
   const intro = lines.slice(0, first)
   // Bullets under a numbered list or a fenced block belong to it, and are not items.
-  if (intro.some(line => CHOICE.test(line) || /^\s*(`{3,}|~{3,})/.test(line))) return { intro: '', items: [plainItem(lines)] }
+  if (intro.some(line => CHOICE.test(line) || fenceOf(line) !== undefined)) return { intro: '', items: [plainItem(lines)] }
   const blocks: string[][] = []
+  let fence: string | undefined
   for (const line of lines.slice(first)) {
-    if (TOP_BULLET.test(line)) blocks.push([line])
+    if (fence === undefined && TOP_BULLET.test(line)) blocks.push([line])
     else blocks[blocks.length - 1]?.push(line)
+    const marks = fenceOf(line)
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
   }
   return { intro: intro.join('\n').trim(), items: blocks.map(itemOf) }
 }
 
-const wordsOf = (text: string) => new Set(text.toLowerCase().replace(/https?:\/\/[^\s)]+/g, ' ').match(/[a-z0-9]{3,}/g) ?? [])
+/** Words that say nothing about which ask it is. */
+const COMMON = new Set(
+  'a an and any are as at be been but by can could did do does for from had has have how i if in into is it its me my now of on or our should so some still than that the their them then there these they this those to up us was we were what when where which who will with would you your'.split(' '),
+)
 
-/** How much of the shorter of two asks is in the other, from 0 to 1. */
-export function likeness(a: Item, b: Item): number {
-  const [x, y] = [a, b].map(item => wordsOf([item.text, ...item.choices.map(choice => choice.answer)].join(' '))) as [Set<string>, Set<string>]
-  const shared = [...x].filter(word => y.has(word)).length
-  return shared / Math.max(1, Math.min(x.size, y.size))
+/** Claude saying that it has asked this already. */
+const ASKED_BEFORE = /\b(still (open|waiting|stands|unanswered|needs?)|from (before|my last|my previous|earlier)|as before|asked (before|earlier|already))\b/i
+
+/** The words of an ask that tell it from another, without addresses, which run long and alike. */
+function wordsOf(item: Item): string[] {
+  const text = item.question.toLowerCase().replace(/https?:\/\/[^\s)]+/g, ' ')
+  return [...new Set(text.match(/[\p{L}\p{N}]+/gu) ?? [])].filter(word => !COMMON.has(word))
+}
+
+/**
+ * Whether the later ask puts the earlier one again. Taking two asks for one loses the earlier, and
+ * missing a repeat only leaves it to be dismissed, so this leans to missing: nearly every word
+ * of the shorter must be in the other, all of them under ten words, and a number in one that is
+ * swapped for another in the other (PR 7, PR 8) makes them different. Where Claude says that it is
+ * asking again, just over half will do.
+ */
+export function isRepeat(later: Item, earlier: Item): boolean {
+  const [x, y] = [wordsOf(later), wordsOf(earlier)]
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x]
+  if (short.length === 0) return later.text === earlier.text
+  const missing = short.filter(word => !long.includes(word))
+  if (missing.some(word => /\d/.test(word)) && long.some(word => /\d/.test(word) && !short.includes(word))) return false
+  return missing.length <= short.length * (ASKED_BEFORE.test(later.text) ? 0.45 : 0.1)
 }

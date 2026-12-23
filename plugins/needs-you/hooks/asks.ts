@@ -1,7 +1,11 @@
 /** What is still open, kept with the conversation, and the changes made to it. */
 
 import type { Ask, Asks } from '../types'
-import { likeness, readSection } from './section'
+import { isRepeat, readSection } from './section'
+import type { Split } from './section'
+
+/** Markdown's own limit per element. A reply with a longer part is left to the engine. */
+export const MARKDOWN_LIMIT = 10000
 
 export const NONE: Asks = { open: [], closed: [], isFolded: false }
 
@@ -13,13 +17,6 @@ const MOST_OPEN = 8
 
 /** A reply with more than this under its section pushes the box off the screen by itself. */
 const LONG_REPLY = 600
-
-/**
- * How alike two asks are before the later is taken as the earlier one put again. Over 725 asks
- * that followed an unanswered one, repeats in new words scored 0.6 and up, and different
- * asks 0.5 and down.
- */
-const SAME_ASK = 0.55
 
 export function isOpen(ask: Ask, item: number): boolean {
   return !ask.done.includes(item)
@@ -49,19 +46,30 @@ export function settle(asks: Asks, section: string, items: number[]): Asks {
  * The asks once a reply has put a new one. Whatever the new one asks again is settled in the older
  * asks, whose boxes the reply has pushed up.
  */
-export function withAsk(asks: Asks, section: string, after: string): Asks {
+export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   const fresh = readSection(section).items
   let older: Asks = { ...asks, open: asks.open.filter(ask => ask.section !== section) }
   for (const ask of older.open) {
-    const again = readSection(ask.section).items.flatMap((item, i) => (fresh.some(one => likeness(one, item) >= SAME_ASK) ? [i] : []))
+    const again = readSection(ask.section).items.flatMap((item, i) => (fresh.some(one => isRepeat(one, item)) ? [i] : []))
     if (again.length > 0) older = settle(older, ask.section, again)
   }
-  const ask: Ask = { section, isBuried: after.length > LONG_REPLY, done: [], picks: {}, explaining: [] }
+  // A reply the engine draws in place of the box has no box in it either.
+  const isBuried = after.length > LONG_REPLY || before.length > MARKDOWN_LIMIT
+  const ask: Ask = { section, isBuried, done: [], picks: {}, explaining: [] }
   return {
     open: [...older.open.map(one => ({ ...one, isBuried: true, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
     isFolded: false,
   }
+}
+
+/**
+ * The asks with some put back as they stood before an answer that never reached Claude. What has
+ * changed in other asks since is kept.
+ */
+export function restore(asks: Asks, before: Ask[]): Asks {
+  const isBack = (ask: Ask) => before.some(one => one.section === ask.section)
+  return { ...asks, open: [...before, ...asks.open.filter(ask => !isBack(ask))], closed: asks.closed.filter(ask => !isBack(ask)) }
 }
 
 /** What answers send as Rob's reply: each question, then the choice he made. */
