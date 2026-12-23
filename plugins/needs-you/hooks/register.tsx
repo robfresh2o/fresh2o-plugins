@@ -1,234 +1,54 @@
 /**
- * Highlights the part of a reply that needs Rob.
+ * Keeps the part of a reply that needs Rob in front of him until he has dealt with it.
  *
  * Rob's global CLAUDE.md has Claude open any reply that needs him with a line reading
  * `**Needs you**`. This finds that line, draws the section under it in a box, and puts the
  * Claude creature from the Stream Deck's Status key beside it, hopping to the same ratified
- * timeline. Only the latest such reply hops, and only until Rob sends a prompt of his own;
- * after that the creature stands still and the box stays, so the transcript does not fill with
- * motion. A turn Rob did not start (a background task finishing, say) does not settle an ask he
- * has not answered, though a new section in its reply takes over the hop.
+ * timeline while the ask is open and standing still after.
  *
- * While the ask is open, a decision draws a button per choice: a top-level bullet with a sentence
- * ending in "?", with a numbered list of two or more one-line choices under it, and optionally a
- * note under those. `(recommended)` marks the primary button. When a choice is too long for a
- * button, the choices stay listed as text and the buttons carry their numbers. Pressing one sends
- * the question and the choice as Rob's reply; with several decisions, the picks collect and send
- * together.
+ * Each thing in the section is one item, answered on its own: a decision has a button per choice, an
+ * action has Done, and any question can be asked about before it is answered. The answer to
+ * the only decision open goes at once. Where several are open the picks collect, and send together,
+ * some now and the rest later, or along with a message Rob types.
  *
- * There is no model call anywhere in this. The marker is plain text, and `isMarker` is the rule
- * the Claude Deck plugin uses to decide when the Status key hops (`isMarkerLine` in
- * `plugin/src/stop-intent.ts` in robfresh2o/Stream-Deck), copied line for line, and so is
- * `inlineAsk` (`inlineAsk` there), so the box and the key agree. Change one and change the other.
+ * An ask stays open until Rob answers, dismisses it or types a message of his own, or Claude
+ * asks the same thing again. Open asks are kept with the conversation, so they are still open when
+ * the session is resumed. They are drawn above the prompt, where no reply can push them up, and the
+ * reply they came from holds a line in their place until they are settled.
+ *
+ * `section.ts` reads the reply, `asks.ts` keeps what is open. No model is called.
  */
 
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
-const active = { plugin: 'needs-you', key: 'active' } as const
-const picks = { plugin: 'needs-you', key: 'picks' } as const
+import type { Ask, Asks } from '../types'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, decisionsIn, isOpen, live, move, openItems, picksIn, recommendedIn, turnTo, withAsk, withMessage } from './asks'
+import type { Answer } from './asks'
+import { CLOSER, briefly, choiceLine, isCut, isNumbered, readSection, split, wholly, withoutCloser } from './section'
+import type { Item } from './section'
+
+const ref = { plugin: 'needs-you', key: 'asks' } as const
 
 /** The Status key's body colour, `BODY` in the deck's `plugin/tools/export_faces.py`. */
 const BODY = '#d77757'
 
-/** Markdown's own limit per element. A reply longer than this is left to the engine. */
-const MARKDOWN_LIMIT = 10000
+/** The columns the creature takes beside a question above the prompt, its gap included. */
+const FIGURE_COLUMNS = 8
 
 /**
- * Whether a line is the marker: once trimmed, with a heading's one to six `#` and the space after
- * them, the `**` or `__` around it, and one colon (inside the bold or after it) taken off, it is
- * "needs you" in any case. A sentence that merely contains the words is not. A quoted or
- * inline-code mention never is either, because neither the `>` nor the backticks come off.
+ * What Claude is told. The desktop app marks a session as waiting on the person when the last lines
+ * of its reply hold a "?" (engine 2.1.354, December 2026), and the section opens the reply, so
+ * the mark was missed for most asks.
  */
-function isMarker(line: string): boolean {
-  let text = line.trim().replace(/^#{1,6}\s+/, '').trim()
-  let droppedColon = false
-  if (text.endsWith(':')) {
-    text = text.slice(0, -1).trim()
-    droppedColon = true
-  }
-  for (const wrap of ['**', '__']) {
-    if (text.length > 2 * wrap.length && text.startsWith(wrap) && text.endsWith(wrap)) {
-      text = text.slice(wrap.length, -wrap.length).trim()
-      break
-    }
-  }
-  if (!droppedColon && text.endsWith(':')) {
-    text = text.slice(0, -1).trim()
-  }
-  return text.toLowerCase() === 'needs you'
-}
+const CLOSER_RULE = `# Closing line for "Needs you"
 
-/**
- * The ask written on the marker's own line, when the marker opens the line in bold with a colon:
- * `**Needs you**: approve the wording` or `**Needs you:** approve the wording`. Null otherwise, so
- * a sentence that only mentions the words ("This **needs you** to approve") never counts.
- */
-function inlineAsk(line: string): string | null {
-  const found = /^(?:#{1,6}\s+)?(\*\*|__)\s*needs you\s*(?::\s*\1|\1\s*:)\s*([^\s:].*)$/i.exec(line.trim())
-  return found?.[2] ?? null
-}
+The needs-you plugin draws the **Needs you** section of a reply as a box with buttons. When a reply has that section, or when the user has still not answered something from an earlier one, make the very last line of the reply exactly this, on a line of its own:
 
-type Split = { before: string; section: string; after: string }
+${CLOSER}
 
-const LIST_OR_INDENT = /^(\s*([-*+]|\d+[.)])\s|\s{2,}\S|\s*>|\s*(`{3,}|~{3,}))/
-const BREAK = /^(#{1,6}\s|(-{3,}|\*{3,}|_{3,})\s*$)/
+The plugin hides that line from the user. The app reads it to mark the session as waiting for them. Leave it out of every other reply, and do not mention it.
 
-/**
- * The reply cut into what comes before the marker, the section it opens, and the rest.
- *
- * The section is the first paragraph after the marker, then every following paragraph that is
- * a list item, indented, quoted or a fenced block, which is how the asks are written: a command
- * an action needs, written after its lead-in, stays in the box. A heading, a rule written
- * without spaces (`---`, `***`, `___`) or an ordinary paragraph ends it. A fenced block is taken
- * whole, blank lines and all, so a command block after the marker stays in one piece. Lines inside fenced code never count as the marker.
- * When the ask starts on the marker's own line (`inlineAsk`), that text opens the section.
- */
-function split(text: string): Split | null {
-  const lines = text.split(/\r?\n/)
-  const line = (i: number): string => lines[i] ?? ''
-  const fenceOf = (line: string) => /^\s*(`{3,}|~{3,})/.exec(line)?.[1]?.[0]
-  let fence: string | undefined
-  let at = -1
-  for (let i = 0; i < lines.length; i++) {
-    const opens = fenceOf(line(i))
-    if (fence === undefined) {
-      if (opens !== undefined) fence = opens
-      else if (isMarker(line(i)) || inlineAsk(line(i)) !== null) {
-        at = i
-        break
-      }
-    } else if (opens === fence) {
-      fence = undefined
-    }
-  }
-  if (at < 0) return null
-  const ask = inlineAsk(line(at))
-  if (ask !== null) lines[at] = ask
-  const start = ask === null ? at + 1 : at
-
-  let end = start
-  let isFirst = true
-  while (end < lines.length) {
-    let next = end
-    while (next < lines.length && line(next).trim() === '') next++
-    if (next >= lines.length || BREAK.test(line(next))) break
-    if (!isFirst && !LIST_OR_INDENT.test(line(next))) break
-    // Take the paragraph, and any list item that runs on without a blank line. A fence opened in
-    // it runs to its close, or to the end of the reply if it never closes.
-    end = next
-    let open: string | undefined
-    while (end < lines.length && (open !== undefined || line(end).trim() !== '')) {
-      if (open === undefined && end > next && BREAK.test(line(end))) break
-      const marks = fenceOf(line(end))
-      if (open === undefined) open = marks
-      else if (marks === open) open = undefined
-      end++
-    }
-    isFirst = false
-  }
-
-  return {
-    before: lines.slice(0, at).join('\n').trim(),
-    section: lines.slice(start, end).join('\n').trim(),
-    after: lines.slice(end).join('\n').trim(),
-  }
-}
-
-/**
- * One thing the section asks of Rob: the bullet's text, and its choices when it is a decision,
- * with any note written under them.
- */
-type Item = { text: string; question: string; choices: Choice[]; note: string }
-type Choice = { number: string; label: string; answer: string; isRecommended: boolean }
-
-const TOP_BULLET = /^[-*+]\s+/
-const CHOICE = /^\s+(\d+)[.)]\s+(.*)$/
-const RECOMMENDED = /\s*(\*\*|__|\*|_)?\(recommended\)\1?\s*/i
-
-/**
- * A "?" that ends a sentence: followed, past any closing bold, code, bracket or quote, by a space
- * or the end. The "?" of a URL query runs on into the query, so it never counts.
- */
-const ENDS_QUESTION = /\?[*_`)"']*(\s|$)/
-
-/**
- * The longest choice drawn on its own button. A decision with a longer choice lists its choices
- * as text and numbers its buttons, so no button runs past the box.
- */
-const LONGEST_LABEL = 40
-
-/** Whether the decision's buttons carry numbers, its choices listed as text above them. */
-function isNumbered(item: Item): boolean {
-  return item.choices.some(choice => choice.label.length > LONGEST_LABEL)
-}
-
-/**
- * The section as its bullets, when it is written as one: each top-level bullet is an item, and a
- * bullet with a numbered list under it is a decision whose choices are that list. Rob's
- * CLAUDE.md writes decisions that way, with `(recommended)` after the recommended choice. A
- * section not written as bullets is null, and draws as plain Markdown with no buttons.
- */
-function itemsOf(section: string): Item[] | null {
-  const lines = section.split('\n')
-  if (!TOP_BULLET.test(lines[0] ?? '')) return null
-  const items: string[][] = []
-  for (const line of lines) {
-    if (TOP_BULLET.test(line)) items.push([line])
-    else items[items.length - 1]?.push(line)
-  }
-  return items.map(block => {
-    const text = block.join('\n').trim()
-    const plain: Item = { text, question: '', choices: [], note: '' }
-    const firstChoice = block.findIndex(line => CHOICE.test(line))
-    if (firstChoice === -1) return plain
-    // Choices are the numbered lines at the first choice's indent, with only blank lines between
-    // them. A choice with lines of its own under it is more than a button can carry, so the bullet
-    // draws as text instead. After the last choice and a blank line, lines no deeper than the
-    // choices are a note, drawn under the buttons. Without the blank line Markdown reads them as
-    // more of the last choice, so they count as the choice's own lines.
-    const indentOf = (line: string) => (/^\s*/.exec(line)?.[0] ?? '').length
-    const indent = indentOf(block[firstChoice] ?? '')
-    const isChoice = (line: string) => CHOICE.test(line) && indentOf(line) === indent
-    let lastChoice = firstChoice
-    block.forEach((line, i) => {
-      if (isChoice(line)) lastChoice = i
-    })
-    const list = block.slice(firstChoice, lastChoice + 1)
-    if (list.some(line => line.trim() !== '' && !isChoice(line))) return plain
-    const tail = block.slice(lastChoice + 1)
-    const noteAt = tail.findIndex(line => line.trim() !== '')
-    if (noteAt === 0) return plain
-    const note = noteAt === -1 ? [] : tail.slice(noteAt)
-    if (note.some(line => line.trim() !== '' && indentOf(line) > indent)) return plain
-    const question = block.slice(0, firstChoice).join(' ').replace(TOP_BULLET, '').replace(/\s+/g, ' ').trim()
-    // A decision asks a direct question, as Rob's CLAUDE.md has it: a sentence of its text ends
-    // in "?", though context may follow it. An action with numbered steps is the same shape
-    // without the question, and its steps are not answers. A lead-in ending in ":" introduces
-    // steps, whatever it asked on the way. A "?" in a URL does not count.
-    const isQuestion = ENDS_QUESTION.test(question) && !question.replace(/[*_`\s]+$/, '').endsWith(':')
-    if (!isQuestion) return plain
-    const choices = list.filter(isChoice).map(line => {
-      // The reply carries the choice as written, so code and links reach Claude intact. A button
-      // draws plain text, so its face loses the backticks around code, the bold and a link's
-      // address, never what is inside the code.
-      const found = CHOICE.exec(line)
-      const answer = (found?.[2] ?? '').replace(RECOMMENDED, ' ').replace(/\s+/g, ' ').trim()
-      return {
-        number: found?.[1] ?? '',
-        label: answer.replace(/`([^`]*)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)]*\)/g, (_, code, bold, link) => code ?? bold ?? link),
-        answer,
-        isRecommended: RECOMMENDED.test(line),
-      }
-    })
-    if (choices.length < 2) return plain
-    return { text, question, choices, note: note.map(line => line.slice(Math.min(indent, indentOf(line)))).join('\n').trim() }
-  })
-}
-
-/** What pressing sends as Rob's reply: each decision's question, then the choice he made. */
-function answerFor(answers: Array<{ question: string; answer: string }>): string {
-  return answers.map(({ question, answer }) => `${question}\n${answer}`).join('\n\n')
-}
+When you put a question again that is still unanswered, repeat it and its choices word for word, after "Still open:" if you like, so that the plugin replaces the earlier one instead of showing both.`
 
 /**
  * The creature, transcribed cell for cell from `cells()` in the deck's `plugin/tools/export_faces.py`.
@@ -271,170 +91,461 @@ function creature(isHopping: boolean): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-0.5 -2.5 12 11" width="48" height="44" shape-rendering="crispEdges"><g fill="${BODY}">${hop}${body}<g>${tuck}${feet}</g></g></svg>`
 }
 
-/** The prompt origins that are not Rob answering. */
-const NOT_ROB = new Set(['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message'])
+/**
+ * Whether a prompt is Rob's own. In the desktop app and the terminal what he types is stamped
+ * `composer`, and from his phone `bridge`. The desktop app's own events reach the session as `sdk`,
+ * as does everything a host that stamps nothing sends, so those count unless they open the way
+ * the app's events do: a hyphenated tag (`<ci-monitor-event>`) or `[Cross-session`.
+ */
+function isFromRob(origin: { kind: string }, text: string): boolean {
+  if (origin.kind === 'composer' || origin.kind === 'bridge') return true
+  return origin.kind === 'sdk' && !/^\s*(<[a-z]+(-[a-z]+)+[\s>]|\[Cross-session)/.test(text)
+}
+
+/** `3 questions`, `1 thing to do`, or `4 things` when an ask holds both. */
+function countOf(items: Item[]): string {
+  const actions = items.filter(item => item.kind === 'action').length
+  const [one, many] = actions === 0 ? ['question', 'questions'] : actions === items.length ? ['thing to do', 'things to do'] : ['thing', 'things']
+  return `${items.length} ${items.length === 1 ? one : many}`
+}
+
+/**
+ * A short key for a box above the prompt, from its words. By its place in the list, the next box
+ * would take the key as one is answered, and a second press would land on it.
+ */
+function keyOf(section: string): string {
+  let hash = 5381
+  for (const char of section) hash = (hash * 33 + (char.codePointAt(0) ?? 0)) >>> 0
+  return hash.toString(36)
+}
+
+/** The items of an ask still waiting for Rob. */
+function itemsLeft(ask: Ask): Item[] {
+  const { items } = readSection(ask.section)
+  return openItems(ask).flatMap(place => items[place] ?? [])
+}
+
+async function readAsks($: EngineInterface): Promise<Asks> {
+  return (await $.state.get(ref)).value ?? NONE
+}
+
+/**
+ * Writes what `change` makes of the asks as they stand, not as a drawing saw them, and tries again
+ * if another press wrote in between. `null` from `change` writes nothing. Says whether it wrote.
+ */
+async function changeAsks($: EngineInterface, change: (asks: Asks) => Asks | null): Promise<boolean> {
+  for (let tries = 0; tries < 5; tries++) {
+    const now = await $.state.get(ref)
+    const next = change(now.value ?? NONE)
+    if (next === null) return false
+    const wrote = await $.state.set(ref, next, { ifVersion: now.version, lasts: 'transcript' })
+    if (wrote.isSet) return true
+  }
+  return false
+}
+
+/** Submits as Rob, and says whether it went in. It waits for a turn under way to end first. */
+async function submit($: EngineInterface, text: string): Promise<boolean> {
+  try {
+    const sent = await $.prompt.submit({ text, asUser: true })
+    if (sent.drop === undefined) return true
+  } catch {
+    // Refused all the same, and told below.
+  }
+  $.ui.toast('That did not reach Claude, so the question is still open.')
+  return false
+}
+
+/**
+ * Sends answers to these boxes as one reply from Rob, once: only the press that sets the items
+ * sending goes on. `choose` picks them from each ask as it stands, since a drawing can be a
+ * press behind.
+ */
+async function send($: EngineInterface, sections: string[], choose: (ask: Ask) => Answer[]): Promise<void> {
+  let sent: Array<{ section: string; answers: Answer[] }> = []
+  let left = 0
+  const isTaken = await changeAsks($, asks => {
+    const chosen = asks.open.filter(ask => sections.includes(ask.section)).map(ask => ({ ask, answers: choose(ask) }))
+    sent = chosen.filter(({ answers }) => answers.length > 0).map(({ ask, answers }) => ({ section: ask.section, answers }))
+    if (sent.length === 0 || chosen.some(({ ask, answers }) => answers.some(({ item }) => !isOpen(ask, item)))) return null
+    left = chosen.flatMap(({ ask, answers }) => {
+      const { items } = readSection(ask.section)
+      return openItems(ask).filter(place => items[place]?.kind !== 'action' && !answers.some(({ item }) => item === place))
+    }).length
+    return sent.reduce((now, { section, answers }) => {
+      const picks = Object.fromEntries(answers.map(({ item, choice }) => [String(item), choice]))
+      const picked = { ...now, open: now.open.map(ask => (ask.section === section ? { ...ask, picks: { ...ask.picks, ...picks } } : ask)) }
+      return move(picked, section, answers.map(({ item }) => item), 'sending')
+    }, asks)
+  })
+  if (!isTaken) return
+  const rest = left > 0 ? `\n\n(I haven't answered the other ${left === 1 ? 'question' : `${left} questions`} yet.)` : ''
+  const isIn = await submit($, sent.map(({ section, answers }) => answersFor(section, answers)).join('\n\n') + rest)
+  await changeAsks($, asks => sent.reduce((now, { section, answers }) => move(now, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'), asks))
+}
+
+/** Asks Claude to say more about one item, which stays open. */
+async function explain($: EngineInterface, section: string, place: number): Promise<void> {
+  const mark = (asks: Asks, isExplaining: boolean): Asks => ({
+    ...asks,
+    open: asks.open.map(ask =>
+      ask.section === section ? { ...ask, explaining: [...ask.explaining.filter(item => item !== place), ...(isExplaining ? [place] : [])] } : ask,
+    ),
+  })
+  const isAsked = await changeAsks($, asks => {
+    const ask = asks.open.find(ask => ask.section === section)
+    return ask === undefined || !isOpen(ask, place) || ask.explaining.includes(place) ? null : mark(asks, true)
+  })
+  if (!isAsked) return
+  const isIn = await submit($, `Can you explain this more simply before I answer it? I haven't decided yet.\n\n${readSection(section).items[place]?.question ?? ''}`)
+  if (!isIn) await changeAsks($, asks => mark(asks, false))
+}
+
+/** Presses a choice, or takes the press back. `onward` is the question to turn to after a press above the prompt. */
+async function pick($: EngineInterface, section: string, place: number, choice: number, onward?: () => Asks['at']): Promise<void> {
+  await changeAsks($, asks => {
+    const ask = asks.open.find(ask => ask.section === section)
+    if (ask === undefined || !isOpen(ask, place)) return null
+    const { [String(place)]: held, ...others } = ask.picks
+    const isTakenBack = held === choice
+    const picks = isTakenBack ? others : { ...others, [String(place)]: choice }
+    const picked = { ...asks, open: asks.open.map(one => (one === ask ? { ...ask, picks } : one)) }
+    return onward === undefined || isTakenBack ? picked : turnTo(picked, onward())
+  })
+}
 
 export const register: Register = on => {
-  // A turn that ends on a reply with a Needs you section makes that section the one that hops.
-  // The final text is what the deck reads too (`last_assistant_message` at Stop). Only the main
-  // conversation counts: a subagent finishing is not a reply to Rob, and Stop, which the deck
-  // reads, fires only for the main loop.
-  //
-  // The section's text is the key, since nothing here ties a turn to the message it drew, so an
-  // earlier reply with exactly the same section hops alongside the latest one.
+  on('prompt.compose', async (_$, e, next) => {
+    const result = await next(e)
+    return { ...result, sections: [...result.sections, { id: 'needs-you:closer', text: CLOSER_RULE, scope: 'session' as const }] }
+  })
+
+  // The final text of a turn is what the deck reads too (`last_assistant_message` at Stop). Only the
+  // main conversation counts: a subagent finishing is not a reply to Rob, and Stop fires only for
+  // the main loop.
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
-    // A reply without a section leaves the hop alone: Rob's own prompt already settled it before
-    // a turn he started, and a turn he did not start does not answer the ask.
-    const found = split(result.text)
-    if (found !== null) {
-      await $.state.set(active, found.section)
-      await $.state.set(picks, null)
-    }
+    const found = split(withoutCloser(result.text))
+    await changeAsks($, asks => {
+      if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found.section)
+      if (asks.open.length === 0) return null
+      return { ...asks, open: asks.open.map(ask => ({ ...ask, explaining: [] })) }
+    })
     return result
   })
 
-  // Rob answering settles it. A prompt he did not send (a background task finishing, a
-  // scheduled trigger, another session's message) is not an answer and leaves it hopping,
-  // through the turn it starts as well.
-  on('prompt.submit', async ($, e, next) => {
-    if (!NOT_ROB.has(e.origin.kind)) {
-      await $.state.set(active, null)
-      await $.state.set(picks, null)
-    }
+  // A resume or a rewind brings back the asks as they were kept, perhaps with an answer on its way that
+  // nothing will now end. So does a reload of the plugin, which leaves the value but not the wait.
+  on('state.set', { plugin: 'needs-you', key: 'asks' }, ($, e, next) => next(next.origin.plugin === 'engine' ? { ...e, value: atRest(e.value) } : e))
+  on('session.start', async ($, e, next) => {
+    await changeAsks($, asks => (asks.open.length + asks.closed.length > 0 ? atRest(asks) : null))
     return next(e)
   })
 
-  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    const found = split(e.props.text)
-    if (found === null) return next(e)
-    if ([found.before, found.section, found.after].some(part => part.length > MARKDOWN_LIMIT)) {
-      return next(e)
+  // A message Rob types carries the picks he has made with it. It settles those, and any question
+  // it quotes, and leaves the rest open. With neither, it is taken as his answer to everything,
+  // and what it closed can be reopened. A slash command answers nothing. A prompt he did not send
+  // (a background task, another session, the app's pull request monitor) leaves every ask alone.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined || !isFromRob(e.origin, e.text)) return next(e)
+    let sent = withMessage(NONE, e.text)
+    await changeAsks($, asks => {
+      sent = withMessage(asks, e.text)
+      if (asks.open.length + asks.closed.length === 0) return null
+      return sent.settles.reduce<Asks>((now, { section, items }) => move(now, section, items, 'sending'), { ...asks, closed: [] })
+    })
+    const settle = (to: 'done' | 'open') =>
+      changeAsks($, asks => {
+        if (sent.settles.length === 0) return null
+        if (!sent.isForAll) return sent.settles.reduce((now, { section, items }) => move(now, section, items, to), asks)
+        return to === 'done' ? closeAsks(asks, sent.settles.map(({ section }) => section)) : null
+      })
+    try {
+      const result = await next(sent.text === e.text ? e : { ...e, text: sent.text })
+      await settle(result.drop === undefined ? 'done' : 'open')
+      return result
+    } catch (error) {
+      await settle('open')
+      throw error
     }
+  })
 
-    const { value = null } = await $.state.get(active)
-    const isHopping = value === found.section
-    const { Box, Text, Markdown, Button } = $.ui.resolve(e)
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || e.props.view.agentId !== undefined) return next(e)
+    const asks = await readAsks($)
+    const { Box, Text, Button } = $.ui.resolve(e)
 
-    // The terminal has no Svg; its table hands one out anyway, as an empty fragment, so the
-    // surface decides, not whether the element exists.
-    let figure
-    if (e.surface === 'terminal') {
-      figure = <Text color={BODY} bold>{isHopping ? '▲' : '■'}</Text>
-    } else {
-      const { Svg } = $.ui.resolve(e)
-      figure = <Svg source={creature(isHopping)} alt={isHopping ? 'Claude hopping' : 'Claude'} width={48} height={44} />
-    }
+    const open = live(asks.open)
+    const closed = live(asks.closed)
 
-    // Pressing answers for Rob. The plugin's own prompt.submit hook does not see a prompt the
-    // plugin submits, so the box settles here, before the reply goes.
-    // Only one press answers: it closes the ask with `ifVersion`, so a second press before the
-    // redraw finds it closed and sends nothing.
-    const answer = async (text: string) => {
-      const open = await $.state.get(active)
-      if (open.value !== found.section) return
-      const closed = await $.state.set(active, null, { ifVersion: open.version })
-      if (!closed.isSet) return
-      await $.state.set(picks, null)
-      await $.prompt.submit({ text, asUser: true })
-    }
-
-    // Buttons only while the ask is open: once Rob has answered, an old box pressing out a reply
-    // would answer a question nobody is asking any more.
-    const items = isHopping ? itemsOf(found.section) : null
-    const decisions = (items ?? []).filter(item => item.choices.length > 0)
-    let body
-    if (items === null || decisions.length === 0) {
-      body = found.section ? <Markdown text={found.section} /> : null
-    } else {
-      const { value: held = null } = await $.state.get(picks)
-      const chosen = held !== null && held.section === found.section ? held.chosen : {}
-      const isSingle = decisions.length === 1
-      // A pick reads the picks as they stand, not as this drawing saw them, and tries again if
-      // another press wrote in between, so two quick presses on different decisions both land.
-      const pick = async (d: number, c: number) => {
-        for (let tries = 0; tries < 5; tries++) {
-          const now = await $.state.get(picks)
-          const kept = now.value != null && now.value.section === found.section ? now.value.chosen : {}
-          const chosen = { ...kept, [String(d)]: c }
-          const wrote = await $.state.set(picks, { section: found.section, chosen }, { ifVersion: now.version })
-          if (wrote.isSet) return
-        }
-      }
-      body = (
-        <Box flexDirection="column">
-          {items.map((item, i) => {
-            if (item.choices.length === 0) return <Markdown key={`item-${i}`} text={item.text} />
-            const d = decisions.indexOf(item)
-            // Long choices stay readable as a numbered list, and their buttons carry the numbers.
-            const numbered = isNumbered(item)
-            const list = numbered
-              ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`).join('')
-              : ''
-            return (
-              <Box key={`item-${i}`} flexDirection="column">
-                <Markdown text={`- ${item.question}${list}`} />
-                <Box flexDirection="row" flexWrap="wrap" columnGap={1} paddingLeft={2}>
-                  {item.choices.map((choice, c) => {
-                    const isPicked = chosen[String(d)] === c
-                    const face = numbered ? choice.number : choice.label
-                    return (
-                      <Button
-                        key={`choice-${d}-${c}`}
-                        label={isPicked ? `✓ ${face}` : face}
-                        variant={choice.isRecommended ? 'primary' : 'secondary'}
-                        onPress={() => {
-                          if (isSingle) {
-                            void answer(answerFor([{ question: item.question, answer: choice.answer }]))
-                          } else {
-                            void pick(d, c)
-                          }
-                        }}
-                      />
-                    )
-                  })}
-                </Box>
-                {item.note ? (
-                  <Box paddingLeft={2}>
-                    <Markdown text={item.note} />
-                  </Box>
-                ) : null}
-              </Box>
-            )
-          })}
-          {!isSingle && decisions.every((_, d) => chosen[String(d)] !== undefined) ? (
-            <Box paddingLeft={2} marginTop={1}>
-              <Button
-                key="send"
-                label="Send answers"
-                variant="primary"
-                onPress={async () => {
-                  // The picks as they stand, not as this drawing saw them.
-                  const now = await $.state.get(picks)
-                  const fresh = now.value != null && now.value.section === found.section ? now.value.chosen : chosen
-                  const answers = decisions.map((item, d) => ({ question: item.question, answer: item.choices[fresh[String(d)] ?? 0]?.answer ?? '' }))
-                  await answer(answerFor(answers))
-                }}
-              />
-            </Box>
-          ) : null}
+    if (open.length === 0 && closed.length > 0) {
+      const items = closed.flatMap(itemsLeft)
+      return (
+        <Box flexDirection="row" columnGap={1} alignItems="center">
+          <Text dimColor>Your message closed {countOf(items)}.</Text>
+          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, now => ({ ...now, open: [...now.closed, ...now.open], closed: [] }))} />
+          <Button key="forget" label="OK" plain onPress={() => changeAsks($, now => ({ ...now, closed: [] }))} />
         </Box>
       )
     }
 
+    if (open.length === 0) return next(e)
+    const fold = () => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))
+    if (asks.isFolded) {
+      return (
+        <Box flexDirection="row" columnGap={1} alignItems="center">
+          <Text color={BODY} bold>Needs you</Text>
+          <Text dimColor>{countOf(open.flatMap(itemsLeft))}</Text>
+          <Button key="fold" label="Show" plain onPress={fold} />
+        </Box>
+      )
+    }
+
+    // The desktop app gives these rows a height of twelve, and redraws them at every step of a scroll,
+    // which judders. So one question shows at a time, cut to what it asks, and More draws all of it.
+    const places = open.flatMap(ask => openItems(ask).map(item => ({ ask, item })))
+    const turned = places.findIndex(({ ask, item }) => ask.section === asks.at?.section && item === asks.at.item)
+    const unpicked = places.findIndex(({ ask, item }) => ask.picks[String(item)] === undefined)
+    const index = turned >= 0 ? turned : Math.max(0, unpicked)
+    const shown = places[index]
+    const item = shown === undefined ? undefined : readSection(shown.ask.section).items[shown.item]
+    if (shown === undefined || item === undefined) return next(e)
+    const { section } = shown.ask
+    const isFull = turned >= 0 && asks.at?.isFull === true
+    const turn = (to: number, isFull = false) => {
+      const place = places[(to + places.length) % places.length]
+      return changeAsks($, now => (place === undefined ? null : turnTo(now, { section: place.ask.section, item: place.item, isFull })))
+    }
+    // On from the one shown to the next without a pick. When there is none, back to the first without.
+    const onward = (): Asks['at'] => {
+      const place = places.slice(index + 1).find(({ ask, item }) => ask.picks[String(item)] === undefined)
+      return place && { section: place.ask.section, item: place.item, isFull: false }
+    }
+    const { answers, footer } = controls($, e, open, ask => `${keyOf(ask.section)}-`, onward)
+    const { intro } = readSection(section)
+    const { Markdown } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row" columnGap={2}>
+        <Box flexShrink={0} alignItems="flex-start">{figure($, e, true)}</Box>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="sm">
+          <Box flexDirection="column" rowGap="xs">
+            <Box flexDirection="row" columnGap={1} alignItems="center">
+              <Text color={BODY} bold>Needs you</Text>
+              {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
+              {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turn(index - 1)} /> : null}
+              {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turn(index + 1)} /> : null}
+              {isCut(intro, item, e.props.bodyColumns - FIGURE_COLUMNS, 3) ? <Button key="more" label={isFull ? 'Less' : 'More'} plain onPress={() => turn(index, !isFull)} /> : null}
+              <Button key="fold" label="Hide" plain onPress={fold} />
+            </Box>
+            {isFull && intro ? <Markdown text={intro} /> : null}
+            {isFull ? <Markdown text={wholly(item)} /> : <Text maxLines={3}>{briefly(item)}</Text>}
+            {isFull && item.note ? <Markdown text={item.note} /> : null}
+            {!isFull && isNumbered(item) ? (
+              <Box flexDirection="column">
+                {item.choices.map((choice, c) => (
+                  <Text key={`choice-${c}`} maxLines={1}>{choiceLine(choice)}</Text>
+                ))}
+              </Box>
+            ) : null}
+          </Box>
+          <Box flexDirection="column" rowGap="md">
+            {answers(shown.ask, item, shown.item)}
+            {footer(`${keyOf(section)}-dismiss-${shown.item}`, () => changeAsks($, now => turnTo(move(now, section, [shown.item], 'done'), onward())))}
+          </Box>
+        </Box>
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    const text = withoutCloser(e.props.text)
+    const found = split(text)
+    if (found === null || [found.before, found.section, found.after].some(part => part.length > MARKDOWN_LIMIT)) {
+      return next(text === e.props.text.trimEnd() ? e : { ...e, props: { ...e.props, text } })
+    }
+    const asks = await readAsks($)
+    const { Box, Text, Markdown } = $.ui.resolve(e)
+    // While it is open it is above the prompt, so here a line stands in for it. A phone may keep
+    // those rows out of sight, and VS Code is untried, so there the box is drawn in the reply too.
+    const ask = live(asks.open).find(ask => ask.section === found.section)
+    const isAbove = ask !== undefined && (e.surface === 'desktop' || e.surface === 'terminal')
     return (
       <Box flexDirection="column">
         {found.before ? <Markdown text={found.before} /> : null}
-        <Box flexDirection="row" borderStyle="round" borderColor={BODY} borderDimColor={!isHopping} paddingX={1} columnGap={2} marginY={1}>
-          <Box flexShrink={0} alignItems="flex-start">{figure}</Box>
-          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-            <Text color={BODY} bold>Needs you</Text>
-            {body}
-          </Box>
+        <Box marginY={1}>
+          {isAbove ? (
+            <Box flexDirection="row" columnGap={1}>
+              <Text color={BODY} bold>Needs you</Text>
+              <Text dimColor>{countOf(itemsLeft(ask))}, above the prompt box</Text>
+            </Box>
+          ) : (
+            box($, e, asks, found.section)
+          )}
         </Box>
         {found.after ? <Markdown text={found.after} /> : null}
       </Box>
     )
   })
+}
+
+/** The creature, or a mark in its place. The terminal hands out an Svg that draws nothing, so the surface decides. */
+function figure($: EngineInterface, e: RenderInput, isHopping: boolean) {
+  if (e.surface === 'terminal') {
+    const { Text } = $.ui.resolve(e)
+    return <Text color={BODY} bold>{isHopping ? '▲' : '■'}</Text>
+  }
+  const { Svg } = $.ui.resolve(e)
+  return <Svg source={creature(isHopping)} alt={isHopping ? 'Claude hopping' : 'Claude'} width={48} height={44} />
+}
+
+/**
+ * The buttons for these asks: `answers` draws one item's, and `footer` those for them all. `keysOf`
+ * starts the keys of an ask's buttons, so boxes in one site keep theirs apart. `onward` is `pick`'s.
+ *
+ * Rows of buttons need `md` between them. The desktop app draws a button 4 px over its row at the top and
+ * the bottom, so the 8 px of `xs` leaves two rows touching.
+ */
+function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string, onward?: () => Asks['at']) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const sections = asks.map(ask => ask.section)
+  const picked = asks.flatMap(picksIn)
+  const decisions = asks.flatMap(ask => decisionsIn(ask).map(item => ({ ask, item })))
+  const openCount = asks.flatMap(openItems).length
+  const footerKeys = asks.length === 1 && asks[0] ? keysOf(asks[0]) : 'all-'
+
+  // The last decision answers at once. While others wait, a press is a pick, so that Rob is not
+  // sending a message per question.
+  const press = (ask: Ask, place: number, choice: number) => {
+    const isAlone = picked.length === 0 && decisions.every(one => one.ask === ask && one.item === place)
+    return isAlone ? send($, [ask.section], () => [{ item: place, choice }]) : pick($, ask.section, place, choice, onward)
+  }
+
+  const answers = (ask: Ask, item: Item, place: number) => {
+    // Long choices are listed by whoever draws the question, and their buttons carry the numbers.
+    const numbered = isNumbered(item)
+    const held = ask.picks[String(place)]
+    const keys = keysOf(ask)
+    return (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md">
+        {item.choices.map((choice, c) => {
+          const face = numbered ? choice.number : choice.label
+          return (
+            <Button
+              key={`${keys}choice-${place}-${c}`}
+              label={held === c ? `✓ ${face}` : face}
+              variant={choice.isRecommended ? 'primary' : 'secondary'}
+              onPress={() => press(ask, place, c)}
+            />
+          )
+        })}
+        {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
+        {item.kind === 'action' ? null : (
+          <Button
+            key={`${keys}other-${place}`}
+            label={item.kind === 'decision' ? 'Something else' : 'Answer'}
+            plain
+            onPress={async () => {
+              const draft = (await $.prompt.read()).text
+              const { isFilled } = await $.prompt.fill({ text: `${draft.trim() === '' ? '' : '\n\n'}${item.question}\n`, mode: 'append' })
+              if (!isFilled) $.ui.toast('The prompt box could not take the question.')
+            }}
+          />
+        )}
+        {ask.explaining.includes(place) ? <Text dimColor>Asked for more</Text> : <Button key={`${keys}explain-${place}`} label="Explain" plain onPress={() => explain($, ask.section, place)} />}
+      </Box>
+    )
+  }
+
+  const footer = (dismissKey: string, dismiss: () => Promise<boolean>) => (
+    <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
+      {picked.length > 0 ? (
+        <Button
+          key={`${footerKeys}send`}
+          label={decisions.every(({ ask, item }) => ask.picks[String(item)] !== undefined) ? 'Send answers' : `Send ${picked.length} of ${openCount}`}
+          variant="primary"
+          onPress={() => send($, sections, picksIn)}
+        />
+      ) : null}
+      {decisions.length > 1 && asks.flatMap(recommendedIn).every(({ choice }) => choice >= 0) && picked.length < decisions.length ? (
+        <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
+      ) : null}
+      <Button key={dismissKey} label="Dismiss" plain onPress={dismiss} />
+      {picked.length > 0 ? <Text dimColor>Or type a message, and your picks go with it.</Text> : null}
+    </Box>
+  )
+
+  return { answers, footer }
+}
+
+/**
+ * The box: the creature, the label and what the section asks. With nothing in it still waiting for
+ * Rob it is settled, and shows the section as written.
+ */
+function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
+  const isHeld = asks.open.some(ask => ask.section === section)
+  const ask = live(asks.open).find(ask => ask.section === section)
+  const { Box, Text, Markdown, Button } = $.ui.resolve(e)
+
+  return (
+    <Box flexDirection="row" borderStyle="round" borderColor={BODY} borderDimColor={ask === undefined} paddingX={1} columnGap={2} flexGrow={1}>
+      <Box flexShrink={0} alignItems="flex-start">{figure($, e, ask !== undefined)}</Box>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="xs">
+        <Text color={BODY} bold>Needs you</Text>
+        {ask === undefined ? settled() : open(ask)}
+      </Box>
+    </Box>
+  )
+
+  // Buttons only while the ask is open: once Rob has answered, an old box pressing out a reply would
+  // answer a question nobody is asking any more. Reopen makes it a live one again, once no answer
+  // to it is on its way.
+  function settled() {
+    if (section === '') return null
+    const reopen = () =>
+      changeAsks($, asks => {
+        if (asks.open.some(one => one.section === section)) return null
+        const shut = asks.closed.find(one => one.section === section)
+        const fresh = { section, done: [], sending: [], picks: {}, explaining: [] }
+        const back = shut ?? fresh
+        const reopened = { ...asks, open: [...asks.open, back], closed: asks.closed.filter(one => one !== shut), isFolded: false }
+        return turnTo(reopened, { section, item: openItems(back)[0] ?? 0, isFull: false })
+      })
+    return (
+      <Box flexDirection="column">
+        <Markdown text={section} />
+        {isHeld ? null : (
+          <Box flexDirection="row">
+            <Button key="reopen" label="Reopen" plain onPress={reopen} />
+          </Box>
+        )}
+      </Box>
+    )
+  }
+
+  function open(ask: Ask) {
+    const { intro, items } = readSection(section)
+    const { answers, footer } = controls($, e, [ask], () => '')
+    return (
+      <Box flexDirection="column" rowGap="lg">
+        {intro ? <Markdown text={intro} /> : null}
+        {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {briefly(item)}</Text>))}
+        {footer('dismiss', () => changeAsks($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) })))}
+      </Box>
+    )
+  }
+
+  function row(item: Item, buttons: ReturnType<ReturnType<typeof controls>['answers']>) {
+    return (
+      <Box flexDirection="column" rowGap="xs">
+        <Markdown text={wholly(item)} />
+        <Box paddingLeft={2}>{buttons}</Box>
+        {item.note ? (
+          <Box paddingLeft={2}>
+            <Markdown text={item.note} />
+          </Box>
+        ) : null}
+      </Box>
+    )
+  }
 }
