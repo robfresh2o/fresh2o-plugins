@@ -22,7 +22,7 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, closeAsks, isOpen, liveAsks, move, onStart, openItems, picksIn, withAsk, withMessage } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeAsks, isOpen, live, move, openItems, picksIn, withAsk, withMessage } from './asks'
 import type { Answer } from './asks'
 import { CLOSER, isNumbered, readSection, split, withoutCloser } from './section'
 import type { Item } from './section'
@@ -45,7 +45,7 @@ ${CLOSER}
 
 The plugin hides that line from the user. The app reads it to mark the session as waiting for them. Leave it out of every other reply, and do not mention it.
 
-When you put a question again that is still unanswered, begin its bullet with "Still open:" and keep the wording close to the first time, so that the plugin replaces the earlier one instead of showing both. Never begin a new question that way.`
+When you put a question again that is still unanswered, repeat it and its choices word for word, after "Still open:" if you like, so that the plugin replaces the earlier one instead of showing both.`
 
 /**
  * The creature, transcribed cell for cell from `cells()` in the deck's `plugin/tools/export_faces.py`.
@@ -209,17 +209,19 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return result
     const found = split(withoutCloser(result.text))
     await changeAsks($, asks => {
-      if (found !== null && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found)
+      if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found)
       if (asks.open.length === 0) return null
       return { ...asks, open: asks.open.map(ask => ({ ...ask, isBuried: true, explaining: [] })) }
     })
     return result
   })
 
+  // A resume or a rewind brings back the asks as they were kept, perhaps with an answer on its way that
+  // nothing will now end. So does a reload of the plugin, which leaves the value but not the wait.
+  on('state.set', { plugin: 'needs-you', key: 'asks' }, ($, e, next) => next(next.origin.plugin === 'engine' ? { ...e, value: atRest(e.value) } : e))
   on('session.start', async ($, e, next) => {
-    const result = await next(e)
-    await changeAsks($, asks => (asks.open.length + asks.closed.length > 0 ? onStart(asks) : null))
-    return result
+    await changeAsks($, asks => (asks.open.length + asks.closed.length > 0 ? atRest(asks) : null))
+    return next(e)
   })
 
   // A message Rob types carries the picks he has made with it. It settles those, and any question
@@ -255,10 +257,11 @@ export const register: Register = on => {
     const asks = await readAsks($)
     const { Box, Text, Button } = $.ui.resolve(e)
 
-    const live = liveAsks(asks)
+    const open = live(asks.open)
+    const closed = live(asks.closed)
 
-    if (live.length === 0 && asks.closed.length > 0) {
-      const items = asks.closed.flatMap(itemsLeft)
+    if (open.length === 0 && closed.length > 0) {
+      const items = closed.flatMap(itemsLeft)
       return (
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Text dimColor>Your message closed {countOf(items)}.</Text>
@@ -268,7 +271,7 @@ export const register: Register = on => {
       )
     }
 
-    const buried = live.filter(ask => ask.isBuried)
+    const buried = open.filter(ask => ask.isBuried)
     if (buried.length === 0) return next(e)
     const items = buried.flatMap(itemsLeft)
     return (
@@ -278,7 +281,7 @@ export const register: Register = on => {
           <Text dimColor>{countOf(items)}</Text>
           <Button key="fold" label={asks.isFolded ? 'Show' : 'Hide'} plain onPress={() => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))} />
         </Box>
-        {asks.isFolded ? null : buried.map((ask, i) => <Box key={`ask-${i}`}>{box($, e, ask, ask.section, `${i}-`)}</Box>)}
+        {asks.isFolded ? null : buried.map((ask, i) => <Box key={`ask-${i}`}>{box($, e, asks, ask.section, `${i}-`)}</Box>)}
       </Box>
     )
   })
@@ -290,12 +293,11 @@ export const register: Register = on => {
       return next(text === e.props.text.trimEnd() ? e : { ...e, props: { ...e.props, text } })
     }
     const asks = await readAsks($)
-    const ask = liveAsks(asks).find(ask => ask.section === found.section)
     const { Box, Markdown } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
         {found.before ? <Markdown text={found.before} /> : null}
-        <Box marginY={1}>{box($, e, ask, found.section, '')}</Box>
+        <Box marginY={1}>{box($, e, asks, found.section, '')}</Box>
         {found.after ? <Markdown text={found.after} /> : null}
       </Box>
     )
@@ -303,11 +305,13 @@ export const register: Register = on => {
 }
 
 /**
- * The box: the creature, the label and what the section asks. With no `ask` it is settled, and
- * shows the section as written. `keys` starts every button's key, so two boxes in one site
- * keep theirs apart.
+ * The box: the creature, the label and what the section asks. With nothing in it still waiting for
+ * Rob it is settled, and shows the section as written. `keys` starts every button's key, so two
+ * boxes in one site keep theirs apart.
  */
-function box($: EngineInterface, e: RenderInput, ask: Ask | undefined, section: string, keys: string) {
+function box($: EngineInterface, e: RenderInput, asks: Asks, section: string, keys: string) {
+  const isHeld = asks.open.some(ask => ask.section === section)
+  const ask = live(asks.open).find(ask => ask.section === section)
   const { Box, Text, Markdown, Button } = $.ui.resolve(e)
   const isHopping = ask !== undefined
 
@@ -332,27 +336,25 @@ function box($: EngineInterface, e: RenderInput, ask: Ask | undefined, section: 
   )
 
   // Buttons only while the ask is open: once Rob has answered, an old box pressing out a reply would
-  // answer a question nobody is asking any more. Reopen makes it a live one again.
+  // answer a question nobody is asking any more. Reopen makes it a live one again, once no answer
+  // to it is on its way.
   function settled() {
     if (section === '') return null
+    const reopen = () =>
+      changeAsks($, asks => {
+        if (asks.open.some(one => one.section === section)) return null
+        const shut = asks.closed.find(one => one.section === section)
+        const fresh = { section, isBuried: true, done: [], sending: [], picks: {}, explaining: [] }
+        return { ...asks, open: [...asks.open, shut ? { ...shut, isBuried: true } : fresh], closed: asks.closed.filter(one => one !== shut) }
+      })
     return (
       <Box flexDirection="column">
         <Markdown text={section} />
-        <Box flexDirection="row">
-          <Button
-            key={`${keys}reopen`}
-            label="Reopen"
-            plain
-            onPress={() =>
-              changeAsks($, asks => {
-                if (asks.open.some(one => one.section === section)) return null
-                const held = asks.closed.find(one => one.section === section)
-                const fresh = { section, isBuried: true, done: [], sending: [], picks: {}, explaining: [] }
-                return { ...asks, open: [...asks.open, held ? { ...held, isBuried: true } : fresh], closed: asks.closed.filter(one => one !== held) }
-              })
-            }
-          />
-        </Box>
+        {isHeld ? null : (
+          <Box flexDirection="row">
+            <Button key={`${keys}reopen`} label="Reopen" plain onPress={reopen} />
+          </Box>
+        )}
       </Box>
     )
   }

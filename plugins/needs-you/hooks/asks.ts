@@ -1,7 +1,7 @@
 /** What is still open, kept with the conversation, and the changes made to it. */
 
 import type { Ask, Asks } from '../types'
-import { askedAgain, readSection } from './section'
+import { isSame, readSection } from './section'
 import type { Split } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
@@ -28,9 +28,9 @@ export function openItems(ask: Ask): number[] {
   return readSection(ask.section).items.flatMap((_, i) => (isOpen(ask, i) ? [i] : []))
 }
 
-/** The asks with something still waiting for Rob. */
-export function liveAsks(asks: Asks): Ask[] {
-  return asks.open.filter(ask => openItems(ask).length > 0)
+/** Those of the asks with something still waiting for Rob. */
+export function live(asks: Ask[]): Ask[] {
+  return asks.filter(ask => openItems(ask).length > 0)
 }
 
 /** The picks waiting to be sent, in the order they are asked. */
@@ -65,15 +65,12 @@ export function move(asks: Asks, section: string, items: number[], to: 'sending'
  * asks, whose boxes the reply has pushed up.
  */
 export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
-  let older: Asks = { ...asks, open: asks.open.filter(ask => ask.section !== section) }
-  for (const item of readSection(section).items) {
-    const earlier = older.open.flatMap(ask => openItems(ask).map(place => ({ section: ask.section, place })))
-    const again = askedAgain(item, earlier.flatMap(one => readSection(one.section).items[one.place] ?? []))
-    for (const i of again) {
-      const one = earlier[i]
-      if (one !== undefined) older = move(older, one.section, [one.place], 'done')
-    }
-  }
+  const fresh = readSection(section).items
+  const others = { ...asks, open: asks.open.filter(ask => ask.section !== section) }
+  const older = others.open.reduce((now, ask) => {
+    const again = readSection(ask.section).items.flatMap((item, i) => (fresh.some(one => isSame(one, item)) ? [i] : []))
+    return move(now, ask.section, again, 'done')
+  }, others)
   // A reply the engine draws in place of the box has no box in it either.
   const isBuried = after.length > LONG_REPLY || before.length > MARKDOWN_LIMIT
   const ask: Ask = { section, isBuried, done: [], sending: [], picks: {}, explaining: [] }
@@ -84,8 +81,11 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   }
 }
 
-/** The asks as a session starts with them. An answer that was on its way when the last one ended is not. */
-export function onStart(asks: Asks): Asks {
+/**
+ * The asks with nothing on its way, as they are when nothing is left running that would end the wait:
+ * the plugin has just loaded, or the engine has put back a value kept with the conversation.
+ */
+export function atRest(asks: Asks): Asks {
   const rested = (ask: Ask): Ask => ({ ...ask, sending: [], explaining: [] })
   return { ...asks, open: asks.open.map(rested), closed: asks.closed.map(rested) }
 }
@@ -125,7 +125,7 @@ export function withMessage(asks: Asks, typed: string): { text: string; settles:
     if (sent.length + quoted.length > 0) settles.push({ section: ask.section, items: [...quoted, ...sent.map(({ item }) => item)] })
   }
   if (settles.length > 0) return { text: [...answers, typed].join('\n\n'), settles, isForAll: false }
-  return { text: typed, settles: liveAsks(asks).map(ask => ({ section: ask.section, items: [] })), isForAll: true }
+  return { text: typed, settles: live(asks.open).map(ask => ({ section: ask.section, items: [] })), isForAll: true }
 }
 
 /** The asks once a message meant for all of these has gone in: closed, to be reopened if he wants. */

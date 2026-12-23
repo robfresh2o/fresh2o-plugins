@@ -140,6 +140,14 @@ describe('several asks', () => {
     })
   }
 
+  test('bold and line breaks do not make it a different ask', async ($, on) => {
+    const { reply } = engine(on)
+    const first = '**Needs you**\n- Restart the Claude app when you have a minute.'
+    await reply($, first)
+    await reply($, '**Needs you**\n- **Restart the Claude app** when\n  you have a minute.')
+    expect(await isOpen($, first)).toBe(false)
+  })
+
   test('the same question with other choices is a different ask', async ($, on) => {
     const { reply } = engine(on)
     const other = '**Needs you**\n- Which apples should I buy?\n  1. Cox\n  2. Gala'
@@ -155,31 +163,29 @@ describe('several asks', () => {
     expect(await isOpen($, '**Needs you**\n- Run this:\n\n  ```\n  one\n  ```')).toBe(true)
   })
 
-  for (const [again, isRepeat] of [
-    ['Still open: which apples, Braeburn or Russet, should I buy?', true],
-    ['**Still open:** which apples should I get?', true],
-    // Five of the ten words of the shorter are in the other, then four.
-    ['Still open: which apples should I buy at noon today', true],
-    ['Still open: which apples should I pick at noon today', false],
+  for (const [lead, isRepeat] of [
+    ['', true],
+    ['Still open: ', true],
+    ['**Still open:** ', true],
+    ['Still open from my last message: ', true],
+    ['Still open. ', true],
+    ['Not sure: ', false],
   ] as const) {
-    test(`"${again}" ${isRepeat ? 'takes the place of' : 'leaves open'} the earlier ask`, async ($, on) => {
+    test(`the same question after "${lead}" ${isRepeat ? 'takes the place of' : 'leaves open'} the earlier one`, async ($, on) => {
       const { reply } = engine(on)
-      const long = '**Needs you**\n- Which apples should I buy for the harvest supper this Friday?'
-      const first = again.startsWith('Still open: which apples should') ? long : APPLES
-      await reply($, first)
-      await reply($, `**Needs you**\n- ${again}`)
-      expect(await isOpen($, first)).toBe(!isRepeat)
+      await reply($, APPLES)
+      await reply($, `**Needs you**\n- One more thing.\n${APPLES.split('\n').slice(1).join('\n').replace('- W', `- ${lead}${lead ? 'w' : 'W'}`)}`)
+      expect(await isOpen($, APPLES)).toBe(!isRepeat)
     })
   }
 
-  test('"Still open" takes the place of the most alike ask alone', async ($, on) => {
-    const { reply } = engine(on)
-    const pears = '**Needs you**\n- Which pears should I buy?\n  1. Comice\n  2. Conference'
-    await reply($, APPLES)
-    await reply($, pears)
-    await reply($, '**Needs you**\n- Still open: which apples should I buy?')
-    expect(await isOpen($, APPLES)).toBe(false)
-    expect(await isOpen($, pears)).toBe(true)
+  test('"Still open" in other words leaves both open, and never closes another', async ($, on) => {
+    const { reply, say } = engine(on)
+    const header = '**Needs you**\n- Which colour should the header be?\n  1. Red\n  2. Blue\n- Which size should the header be?\n  1. Big\n  2. Small'
+    await reply($, header)
+    await say($, 'Which colour should the header be? what did we use before?')
+    await reply($, '**Needs you**\n- Still open: which colour should the header be?\n  1. Red\n  2. Blue')
+    expect(await (await message($, header)).find({ key: 'choice-1-0' }) !== undefined).toBe(true)
   })
 
   test('answering one ask leaves the same places in another open', async ($, on) => {
@@ -203,7 +209,7 @@ describe('several asks', () => {
   test('only the question asked again is settled in the earlier box', async ($, on) => {
     const { reply } = engine(on)
     await reply($, THREE)
-    await reply($, '**Needs you**\n- Still open: which branch does it land on, main or release?')
+    await reply($, '**Needs you**\n- Still open: which branch does it land on?\n  1. main\n  2. release')
     const ui = await message($, THREE)
     expect(await ui.find({ type: 'Button', key: 'choice-0-0' }) !== undefined).toBe(true)
     expect(await ui.find({ type: 'Button', key: 'choice-1-0' })).toBe(undefined)
@@ -491,7 +497,7 @@ describe('the closing line', () => {
     const { sections } = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['desktop'], tools: [], outputStyle: null, traits: [] } as any)
     expect(sections.map((s: any) => s.id)).toEqual(['intro', 'needs-you:closer'])
     expect(sections[1]?.text).toContain('\nOver to you?\n')
-    expect(sections[1]?.text).toContain('begin its bullet with "Still open:"')
+    expect(sections[1]?.text).toContain('repeat it and its choices word for word')
   })
 
   test('is hidden from a reply with a section, whose box still opens', async ($, on) => {
@@ -663,6 +669,14 @@ describe('replies the box cannot hold', () => {
     expect(await labels(await band($))).toContain('Braeburn')
   })
 
+  test('a marker with nothing under it does not end the offer to reopen', async ($, on) => {
+    const { reply, say } = engine(on)
+    await reply($, APPLES)
+    await say($, 'catch me up')
+    await reply($, '**Needs you**')
+    expect(await labels(await band($))).toEqual(['Reopen', 'OK'])
+  })
+
   for (const [what, text] of [
     ['a marker with nothing under it', '**Needs you**'],
     ['a section longer than one element takes', `**Needs you**\n- ${'x'.repeat(10001)}`],
@@ -828,6 +842,73 @@ describe('while an answer waits to go in', () => {
     await sent
   })
 
+  test('an answer that arrives settles its question in a box closed meanwhile', async ($, on) => {
+    const { held, waiting, reply } = holding(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-1' })
+    const sent = ui.press({ key: 'send' })
+    await waiting(1)
+    const typed = $.prompt.submit({ text: 'hold on', wait: false, origin: { kind: 'composer' } })
+    await waiting(2)
+    held[1]?.let()
+    await typed
+    held[0]?.let()
+    await sent
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await (await message($, THREE)).press({ key: 'reopen' })
+    const after = await message($, THREE)
+    expect(await after.find({ key: 'choice-0-1' })).toBe(undefined)
+    expect(await after.find({ key: 'choice-1-1' }) !== undefined).toBe(true)
+  })
+
+  test('a question asked again while its answer waits is done in the earlier box, even if the answer is refused', async ($, on) => {
+    const { held, waiting, reply } = holding(on)
+    await reply($, `${APPLES}\n- Water the plants.`)
+    const earlier = `${APPLES}\n- Water the plants.`
+    const sent = (await message($, earlier)).press({ key: 'choice-0-1' })
+    await waiting(1)
+    await reply($, APPLES)
+    held[0]?.let(NO)
+    await sent
+    expect(await (await message($, earlier)).find({ key: 'choice-0-1' })).toBe(undefined)
+    expect(await isOpen($, APPLES)).toBe(true)
+  })
+
+  test('a box with nothing left but an answer on its way offers no Reopen, and none is counted as closed', async ($, on) => {
+    const { held, waiting, reply } = holding(on)
+    await reply($, APPLES)
+    const typed = $.prompt.submit({ text: 'the red ones', wait: false, origin: { kind: 'composer' } })
+    await waiting(1)
+    const ui = await message($, APPLES)
+    const sent = ui.press({ key: 'choice-0-1' })
+    await waiting(2)
+    expect(await labels(ui)).toEqual([])
+    held[0]?.let()
+    await typed
+    expect(await labels(await band($))).toEqual([])
+    held[1]?.let()
+    await sent
+  })
+
+  test('an answer on its way as the session starts is open again in a closed ask too', async ($, on) => {
+    const { held, waiting, reply } = holding(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-1' })
+    const sent = ui.press({ key: 'send' })
+    await waiting(1)
+    const typed = $.prompt.submit({ text: 'hold on', wait: false, origin: { kind: 'composer' } })
+    await waiting(2)
+    held[1]?.let()
+    await typed
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await (await message($, THREE)).press({ key: 'reopen' })
+    expect((await (await message($, THREE)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
+    held[0]?.let()
+    await sent
+  })
+
   test('a submit that throws counts as refused', async ($, on) => {
     const { held, waiting, reply } = holding(on)
     await reply($, APPLES)
@@ -843,10 +924,10 @@ describe('while an answer waits to go in', () => {
     const { held, waiting, reply } = holding(on)
     await reply($, THREE)
     await (await message($, THREE)).press({ key: 'choice-0-1' })
-    const typed = $.prompt.submit({ text: 'and the branch?', wait: false, origin: { kind: 'composer' } }).catch(() => undefined)
+    const typed = $.prompt.submit({ text: 'and the branch?', wait: false, origin: { kind: 'composer' } }).then(() => 'sent', () => 'failed')
     await waiting(1)
     held[0]?.fail()
-    await typed
+    expect(await typed).toBe('failed')
     expect((await (await message($, THREE)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
   })
 

@@ -247,30 +247,23 @@ export function readSection(section: string): { intro: string; items: Item[] } {
   return { intro: intro.join('\n').trim(), items: blocks.map(itemOf) }
 }
 
-/** Whether an item opens by saying that it was asked before, as the instruction to Claude has it. */
-const STILL_OPEN = /^[*_\s]*still open\b/i
+/** How Claude opens a question it asks again: `Still open:`, or `Still open from my last message:`. */
+const STILL_OPEN = /^[*_\s]*still open\b[^:.?]*[:.][*_\s]*/i
 
-const wordsOf = (item: Item) => new Set(item.question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-
-/** How much of the shorter question is in the other, from 0 to 1. */
-function overlap(a: Item, b: Item): number {
-  const [x, y] = [wordsOf(a), wordsOf(b)]
-  return [...x].filter(word => y.has(word)).length / Math.max(1, Math.min(x.size, y.size))
-}
-
-/** An item as it reads, whatever its spacing and whichever choice is recommended. */
-const wordingOf = (item: Item) => [item.kind === 'decision' ? item.question : item.text, ...item.choices.map(choice => choice.answer)].join('\n').replace(/\s+/g, ' ')
+/** An item as it reads, whatever its spacing, capitals and emphasis, and whichever choice is recommended. */
+const wordingOf = (item: Item) =>
+  [(item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, '')).replace(STILL_OPEN, ''), ...item.choices.map(choice => choice.answer)]
+    .join('\n')
+    .replace(/[*_]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
 
 /**
- * Which of the earlier items the later one asks again, by their places. Two different asks can be
- * nearly the same words, and taking one for the other loses an ask, so only the same wording
- * counts, or Claude saying "Still open". Then it is the one earlier item most like it, if at
- * least half of the shorter is in the other. A repeat this misses is a box to dismiss.
+ * Whether two items ask the same thing. Only the same wording counts, choices included, because two
+ * different asks can be nearly the same words, and taking one for the other loses an ask. A
+ * repeat this misses is a box to dismiss.
  */
-export function askedAgain(later: Item, earlier: Item[]): number[] {
-  const same = earlier.flatMap((item, i) => (wordingOf(item) === wordingOf(later) ? [i] : []))
-  if (same.length > 0 || !STILL_OPEN.test(later.question)) return same
-  const likeness = earlier.map(item => overlap(later, item))
-  const most = Math.max(0, ...likeness)
-  return most >= 0.5 ? [likeness.lastIndexOf(most)] : []
+export function isSame(a: Item, b: Item): boolean {
+  return wordingOf(a) === wordingOf(b)
 }
