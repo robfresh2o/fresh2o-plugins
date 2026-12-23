@@ -25,14 +25,17 @@ function engine(on: any) {
     submitted.push(e.text)
     return e
   })
+  const draft = { text: '', isShut: false }
+  on('prompt.read', () => ({ value: { text: draft.text, cursor: 0 } }))
   on('prompt.fill', (_$: unknown, e: any) => {
     filled.push({ text: e.text, mode: e.mode })
-    return { isFilled: true, text: e.text, cursor: 0 }
+    return { isFilled: !draft.isShut, text: e.text, cursor: 0 }
   })
   on('ui.render', ($: any, e: any) => $.ui.resolve(e).Text({ children: `engine: ${e.props.text ?? ''}` }))
   return {
     submitted,
     filled,
+    draft,
     reply: async ($: any, text: string) => {
       last.text = text
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
@@ -53,6 +56,8 @@ const band = ($: any, surface = 'desktop', props = {}) =>
   })
 
 const labels = async (ui: any) => (await ui.findAll({ type: 'Button' })).map((b: any) => b.props.label)
+/** Presses a button above the prompt by the words on it. */
+const pressAbove = async (ui: any, label: string) => ui.press({ key: (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === label)?.props.key })
 const isOpen = async ($: any, reply: string) => (await (await message($, reply)).find({ type: 'Svg' }))?.props.alt === 'Claude hopping'
 
 describe('what closes an ask', () => {
@@ -279,6 +284,36 @@ describe('answering part of a box', () => {
     expect(await after.find({ key: 'choice-1-0' }) !== undefined).toBe(true)
   })
 
+  test('Something else starts a new paragraph after what is already typed', async ($, on) => {
+    const { reply, filled, draft } = engine(on)
+    draft.text = 'Which one was first?'
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'other-0' })
+    expect(filled).toEqual([{ text: '\n\nWhich apples should I buy?\n', mode: 'append' }])
+  })
+
+  test('Something else says when the prompt box cannot take the question', async ($, on) => {
+    const { reply, draft } = engine(on)
+    const toasts: string[] = []
+    on('ui.toast', (_$: unknown, e: any) => {
+      toasts.push(e.text)
+      return { value: undefined }
+    })
+    draft.isShut = true
+    await reply($, APPLES)
+    await (await message($, APPLES)).press({ key: 'other-0' })
+    expect(toasts).toEqual(['The prompt box could not take the question.'])
+  })
+
+  test('a quoted question is known whatever its spacing', async ($, on) => {
+    const { reply, say } = engine(on)
+    await reply($, THREE)
+    await say($, '> Which branch does\n  it land on?'.replace('> ', '') + '\nrelease')
+    const ui = await message($, THREE)
+    expect(await ui.find({ key: 'choice-1-0' })).toBe(undefined)
+    expect(await ui.find({ key: 'choice-0-0' }) !== undefined).toBe(true)
+  })
+
   test('Explain asks once and leaves the question open', async ($, on) => {
     const { reply, submitted } = engine(on)
     await reply($, APPLES)
@@ -426,7 +461,7 @@ describe('above the prompt', () => {
     const { reply, submitted } = engine(on)
     await reply($, APPLES)
     await reply($, 'CI is green.')
-    await (await band($)).press({ key: '0-choice-0-1' })
+    await pressAbove(await band($), 'Russet')
     expect(submitted).toEqual(['Which apples should I buy?\nRusset'])
     expect(await isOpen($, APPLES)).toBe(false)
     expect(await buttons($)).toEqual([])
@@ -440,6 +475,19 @@ describe('above the prompt', () => {
     expect(await buttons($)).toEqual(['Show'])
     await reply($, FENCE)
     expect(await buttons($)).toContain('Braeburn')
+  })
+
+  test('a second press on a button that has gone does not land on the next box', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, APPLES)
+    await reply($, FENCE)
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    const key = (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === 'Russet')?.props.key
+    await ui.press({ key })
+    await Promise.allSettled([ui.press({ key })])
+    expect(submitted).toEqual(['Which apples should I buy?\nRusset'])
+    expect(await isOpen($, FENCE)).toBe(true)
   })
 
   test('stays out of the way of a survey and of an agent transcript', async ($, on) => {
@@ -626,8 +674,7 @@ describe('reopening', () => {
     await say($, 'hold on')
     await (await band($)).press({ key: 'reopen' })
     const above = await band($)
-    expect(await above.find({ key: '0-choice-0-0' })).toBe(undefined)
-    expect(await above.find({ key: '0-choice-1-0' }) !== undefined).toBe(true)
+    expect(await labels(above)).toEqual(['Hide', 'main', 'release', 'Something else', 'Explain', 'Done', 'Explain', 'Dismiss'])
   })
 
   test('from the box in the transcript does the same', async ($, on) => {
@@ -639,8 +686,14 @@ describe('reopening', () => {
     await say($, 'hold on')
     await (await message($, THREE)).press({ key: 'reopen' })
     const above = await band($)
-    expect(await above.find({ key: '0-choice-0-0' })).toBe(undefined)
-    expect(await above.find({ key: '0-choice-1-0' }) !== undefined).toBe(true)
+    expect(await labels(above)).toEqual(['Hide', 'main', 'release', 'Something else', 'Explain', 'Done', 'Explain', 'Dismiss'])
+  })
+
+  test('two quick presses open one box', async ($, on) => {
+    engine(on)
+    const ui = await message($, APPLES)
+    await Promise.allSettled([ui.press({ key: 'reopen' }), ui.press({ key: 'reopen' })])
+    expect((await labels(await band($))).filter((label: string) => label === 'Braeburn')).toEqual(['Braeburn'])
   })
 
   test('keeps an ask that arrives as it is pressed', async ($, on) => {
@@ -820,7 +873,7 @@ describe('while an answer waits to go in', () => {
     await reply($, APPLES)
     await reply($, 'CI is green.')
     const ui = await band($)
-    const sent = ui.press({ key: '0-choice-0-1' })
+    const sent = pressAbove(ui, 'Russet')
     await waiting(1)
     expect((await ui.findAll({ type: 'Text' })).map((text: any) => text.text)).not.toContain('Needs you')
     held[0]?.let()
@@ -862,7 +915,27 @@ describe('while an answer waits to go in', () => {
     expect(await after.find({ key: 'choice-1-1' }) !== undefined).toBe(true)
   })
 
-  test('a question asked again while its answer waits is done in the earlier box, even if the answer is refused', async ($, on) => {
+  test('a question asked again while its answer waits is done in the new box when the answer goes in', async ($, on) => {
+    const { held, waiting, reply } = holding(on)
+    const header = '**Needs you**\n- Which colour?\n  1. Red (recommended)\n  2. Blue\n- Which size?\n  1. Big (recommended)\n  2. Small'
+    const again = '**Needs you**\n- Still open: which colour?\n  1. Red (recommended)\n  2. Blue\n- Still open: which size?\n  1. Big (recommended)\n  2. Small'
+    await reply($, header)
+    const ui = await message($, header)
+    await ui.press({ key: 'choice-1-1' })
+    const sent = ui.press({ key: 'send' })
+    await waiting(1)
+    await reply($, again)
+    // Until then it cannot be answered a second time.
+    expect(await (await message($, again)).find({ key: 'choice-1-0' })).toBe(undefined)
+    held[0]?.let()
+    await sent
+    const after = await message($, again)
+    expect(await after.find({ key: 'choice-0-0' }) !== undefined).toBe(true)
+    expect(await after.find({ key: 'choice-1-0' })).toBe(undefined)
+    expect(await after.find({ key: 'accept' })).toBe(undefined)
+  })
+
+  test('a question asked again while its answer waits opens in the new box alone if the answer is refused', async ($, on) => {
     const { held, waiting, reply } = holding(on)
     await reply($, `${APPLES}\n- Water the plants.`)
     const earlier = `${APPLES}\n- Water the plants.`
@@ -872,7 +945,7 @@ describe('while an answer waits to go in', () => {
     held[0]?.let(NO)
     await sent
     expect(await (await message($, earlier)).find({ key: 'choice-0-1' })).toBe(undefined)
-    expect(await isOpen($, APPLES)).toBe(true)
+    expect((await (await message($, APPLES)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ Russet')
   })
 
   test('a box with nothing left but an answer on its way offers no Reopen, and none is counted as closed', async ($, on) => {

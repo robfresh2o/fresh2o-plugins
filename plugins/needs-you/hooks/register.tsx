@@ -106,6 +106,16 @@ function countOf(items: Item[]): string {
   return `${items.length} ${items.length === 1 ? one : many}`
 }
 
+/**
+ * A short key for a box above the prompt, from its words. By its place in the list, the next box
+ * would take the key as one is answered, and a second press would land on it.
+ */
+function keyOf(section: string): string {
+  let hash = 5381
+  for (const char of section) hash = (hash * 33 + (char.codePointAt(0) ?? 0)) >>> 0
+  return hash.toString(36)
+}
+
 /** The items of an ask still waiting for Rob. */
 function itemsLeft(ask: Ask): Item[] {
   const { items } = readSection(ask.section)
@@ -281,7 +291,7 @@ export const register: Register = on => {
           <Text dimColor>{countOf(items)}</Text>
           <Button key="fold" label={asks.isFolded ? 'Show' : 'Hide'} plain onPress={() => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))} />
         </Box>
-        {asks.isFolded ? null : buried.map((ask, i) => <Box key={`ask-${i}`}>{box($, e, asks, ask.section, `${i}-`)}</Box>)}
+        {asks.isFolded ? null : buried.map(ask => <Box key={`ask-${keyOf(ask.section)}`}>{box($, e, asks, ask.section, `${keyOf(ask.section)}-`)}</Box>)}
       </Box>
     )
   })
@@ -429,7 +439,8 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string, ke
               label={item.kind === 'decision' ? 'Something else' : 'Answer'}
               plain
               onPress={async () => {
-                const { isFilled } = await $.prompt.fill({ text: `${item.question}\n`, mode: 'append' })
+                const draft = (await $.prompt.read()).text
+                const { isFilled } = await $.prompt.fill({ text: `${draft.trim() === '' ? '' : '\n\n'}${item.question}\n`, mode: 'append' })
                 if (!isFilled) $.ui.toast('The prompt box could not take the question.')
               }}
             />

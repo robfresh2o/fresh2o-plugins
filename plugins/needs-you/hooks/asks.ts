@@ -44,17 +44,19 @@ export function picksIn(ask: Ask): Answer[] {
 /**
  * The asks with these items of one moved on: `sending` as an answer leaves, then `done` once Claude
  * has it, or `open` if it was refused, with the pick still made. Each move touches only its own
- * items, so whatever else changed while the answer waited stands. An ask with every item done goes.
+ * items, so whatever else changed while the answer waited stands. A question moves in every box that
+ * asks it, since Claude may have asked it again while the answer waited. An ask with every item
+ * done goes.
  */
 export function move(asks: Asks, section: string, items: number[], to: 'sending' | 'done' | 'open'): Asks {
-  const isMoved = (item: number) => items.includes(item)
+  const wanted = readSection(section).items.filter((_, i) => items.includes(i))
   const moved = (ask: Ask): Ask => {
-    if (ask.section !== section) return ask
-    const sending = ask.sending.filter(item => !isMoved(item))
+    const places = readSection(ask.section).items.flatMap((item, i) => (wanted.some(one => isSame(one, item)) ? [i] : []))
+    if (places.length === 0) return ask
+    const sending = ask.sending.filter(item => !places.includes(item))
     if (to === 'open') return { ...ask, sending }
-    if (to === 'sending') return { ...ask, sending: [...sending, ...items] }
-    const picks = Object.fromEntries(Object.entries(ask.picks).filter(([item]) => !isMoved(Number(item))))
-    return { ...ask, sending, picks, done: [...ask.done.filter(item => !isMoved(item)), ...items] }
+    if (to === 'sending') return { ...ask, sending: [...sending, ...places] }
+    return { ...ask, sending, done: [...ask.done.filter(item => !places.includes(item)), ...places] }
   }
   const isLeft = (ask: Ask) => ask.done.length < readSection(ask.section).items.length
   return { ...asks, open: asks.open.map(moved).filter(isLeft), closed: asks.closed.map(moved).filter(isLeft) }
@@ -62,7 +64,7 @@ export function move(asks: Asks, section: string, items: number[], to: 'sending'
 
 /**
  * The asks once a reply has put a new one. Whatever the new one asks again is done in the older
- * asks, whose boxes the reply has pushed up.
+ * asks, whose boxes the reply has pushed up. If its answer is on its way, it is so in the new one.
  */
 export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   const fresh = readSection(section).items
@@ -73,7 +75,19 @@ export function withAsk(asks: Asks, { before, section, after }: Split): Asks {
   }, others)
   // A reply the engine draws in place of the box has no box in it either.
   const isBuried = after.length > LONG_REPLY || before.length > MARKDOWN_LIMIT
-  const ask: Ask = { section, isBuried, done: [], sending: [], picks: {}, explaining: [] }
+  const waiting = fresh.flatMap((item, place) =>
+    asks.open.flatMap(ask =>
+      readSection(ask.section).items.flatMap((one, i) => (ask.sending.includes(i) && isSame(one, item) ? [{ place, choice: ask.picks[String(i)] }] : [])),
+    ),
+  )
+  const ask: Ask = {
+    section,
+    isBuried,
+    done: [],
+    sending: [...new Set(waiting.map(({ place }) => place))],
+    picks: Object.fromEntries(waiting.flatMap(({ place, choice }) => (choice === undefined ? [] : [[String(place), choice]]))),
+    explaining: [],
+  }
   return {
     open: [...older.open.map(one => ({ ...one, isBuried: true, explaining: [] })), ask].slice(-MOST_OPEN),
     closed: [],
