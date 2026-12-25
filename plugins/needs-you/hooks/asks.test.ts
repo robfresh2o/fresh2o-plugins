@@ -440,13 +440,16 @@ test(`the reply holds a line in place of the box, which opens up once it is sett
     })
   }
 
-  test('a new ask ends the offer to reopen the last ones', async ($, on) => {
+  test('a new ask leaves the offer to reopen what a message closed, until his next message', async ($, on) => {
     const { reply, say, model } = engine(on)
     await reply($, APPLES)
     model.dealt = [1]
     await say($, 'can you catch me up?')
     await reply($, FENCE)
     await (await message($, FENCE)).press({ key: 'choice-0-0' })
+    expect(await buttons($)).toEqual(['Reopen', 'OK'])
+    model.dealt = []
+    await say($, 'thanks')
     expect(await buttons($)).toEqual([])
   })
 

@@ -190,7 +190,6 @@ async function submit($: EngineInterface, text: string): Promise<boolean> {
   // Before it goes, since the session works from then on. An answer pressed while it already works
   // waits for that turn to end, so the mark is then for the end of the turn the answer starts.
   const isOwed = await clearDot($)
-  const takeBack = noteSaid(text)
   try {
     const sent = await $.prompt.submit({ text, asUser: true })
     if (sent.drop === undefined) {
@@ -200,7 +199,6 @@ async function submit($: EngineInterface, text: string): Promise<boolean> {
   } catch {
     // Refused all the same, and told below.
   }
-  takeBack()
   $.ui.toast('That did not reach Claude, so the question is still open.')
   return false
 }
@@ -249,24 +247,10 @@ async function dismiss($: EngineInterface, change: (asks: Asks) => Asks): Promis
 const JUDGE_MS = 20000
 
 /**
- * Which turns answer something Rob said. `said` holds his prompts until a turn starts with them, since one he
- * types while a background turn runs waits for that to end, and doesn't make it his.
- */
-const turn: { isRobs: boolean; said: string[] } = { isRobs: false, said: [] }
-
-/** Notes a prompt of Rob's on its way in. What it returns takes the note back, if the prompt is refused. */
-function noteSaid(text: string): () => void {
-  turn.said = [...turn.said, text].slice(-10)
-  return () => {
-    turn.said = turn.said.filter(one => one !== text)
-  }
-}
-
-/**
  * Leaves one version on the screen of what a new section asks again in other words. Away from the turn, so
  * that nothing waits for it. When the model can't be asked, or doesn't answer, every ask stays.
  */
-async function settleRepeats($: EngineInterface, section: string, isRobs: boolean): Promise<void> {
+async function settleRepeats($: EngineInterface, section: string): Promise<void> {
   const asks = await readAsks($)
   const earlier = earlierThan(asks, section)
   const fresh = freshIn(asks, section)
@@ -278,9 +262,9 @@ async function settleRepeats($: EngineInterface, section: string, isRobs: boolea
     const repeats = repeatsIn(answer.text, earlier.length, fresh.length).flatMap(pair => {
       const one = earlier[pair.earlier]
       const by = fresh[pair.fresh]
-      return one === undefined || by === undefined ? [] : [{ by: by.item, section: one.section, item: one.item, saysMore: pair.saysMore }]
+      return one === undefined || by === undefined ? [] : [{ by: by.item, section: one.section, item: one.item, version: pair.version }]
     })
-    if (repeats.length > 0) await changeAsks($, now => withRepeats(now, section, repeats, isRobs))
+    if (repeats.length > 0) await changeAsks($, now => withRepeats(now, section, repeats))
   } catch {
     // The person's settings don't allow the model.
   }
@@ -335,15 +319,6 @@ export const register: Register = on => {
     return { ...result, sections: [...result.sections, { id: 'needs-you:rules', text: RULES, scope: 'session' as const }] }
   })
 
-  // The text a turn starts with holds the prompts it answers, several when they had queued, each on lines of its own.
-  on('turn.start', ($, e, next) => {
-    if (e.agentId !== undefined) return next(e)
-    const isIn = (one: string) => `\n${e.text}\n`.includes(`\n${one}\n`)
-    turn.isRobs = turn.said.some(isIn)
-    turn.said = turn.said.filter(one => !isIn(one))
-    return next(e)
-  })
-
   // The final text of a turn is what the deck reads too (`last_assistant_message` at Stop). Only the
   // main conversation counts: a subagent finishing is not a reply to Rob, and Stop fires only for
   // the main loop.
@@ -360,9 +335,7 @@ export const register: Register = on => {
       // The app marks a turn that failed, or that ends on a question, and those marks are new.
       if (e.reason === 'answer' && !endsAsking(result.text)) $.clock.after(REST_MS, () => void clearDot($))
     }
-    const { isRobs } = turn
-    turn.isRobs = false
-    if (found !== null && earlierThan(await readAsks($), found.section).length > 0) $.clock.after(0, () => void settleRepeats($, found.section, isRobs))
+    if (found !== null && earlierThan(await readAsks($), found.section).length > 0) $.clock.after(0, () => void settleRepeats($, found.section))
     return result
   })
 
@@ -396,15 +369,12 @@ export const register: Register = on => {
     })
     const settle = (to: 'done' | 'open') =>
       changeAsks($, asks => (sent.settles.length === 0 ? null : sent.settles.reduce((now, { section, items }) => move(now, section, items, to), asks)))
-    const takeBack = noteSaid(sent.text)
     try {
       const result = await next({ ...e, text: sent.text, ...(note === null ? {} : { context: [...(e.context ?? []), note] }) })
-      if (result.drop !== undefined) takeBack()
       await settle(result.drop === undefined ? 'done' : 'open')
       if (result.drop === undefined && waiting.length > 0) $.clock.after(0, () => void settleDealt($, e.text, waiting, inFront))
       return result
     } catch (error) {
-      takeBack()
       await settle('open')
       throw error
     }

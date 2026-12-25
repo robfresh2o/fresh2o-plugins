@@ -3,7 +3,7 @@ import { dealtIn } from './repeats'
 import { blocksOf } from './section'
 
 const NONE = '{"why": "", "repeats": []}'
-const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1, "newSaysMore": false}]}'
+const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1, "version": "reminder"}]}'
 
 const FULL = [
   '**Needs you**',
@@ -38,16 +38,11 @@ function engine(on: any) {
   const judge: { says: string; once?: string; isBlocked?: boolean; fails?: boolean; before?: () => Promise<unknown> } = { says: NONE }
   const clock = mock.clock(on)
   on('turn.complete', () => ({ text: last.text }))
-  on('turn.start', (_$: unknown, e: any) => ({ turnId: e.turnId }))
-  /** The prompts that have gone in since the last turn began, which the next one starts with. */
-  let entered: string[] = []
   /** Holds a prompt back, as a turn under way does. */
-  const hold: { until?: Promise<void>; isRefusing?: boolean } = {}
+  const hold: { until?: Promise<void> } = {}
   on('prompt.submit', async (_$: unknown, e: any) => {
     await hold.until
-    if (hold.isRefusing) return { drop: 'no' }
     submitted.push(e.text)
-    entered.push(e.text)
     notes.push(e.context)
     return e
   })
@@ -71,8 +66,6 @@ function engine(on: any) {
     notes,
     reply: async ($: any, text: string) => {
       last.text = text
-      await $.turn.start({ text: entered.join('\n\n'), turnId: 't1' })
-      entered = []
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
       await clock.advance(1)
       await clock.settle?.()
@@ -205,46 +198,36 @@ describe('the chat keeps a line', () => {
   })
 })
 
-describe('the version he can answer from stays', () => {
-  test('when background work asks again in less', async ($, on) => {
+describe('which version of a question stays', () => {
+  const after = async ($: any, on: any, second: string, version: string) => {
     const { reply, judge } = engine(on)
     await reply($, FULL)
-    judge.says = SAME
-    await reply($, THIN)
-    const ui = await band($)
+    judge.says = SAME.replace('reminder', version)
+    await reply($, second)
+    return band($)
+  }
+
+  test('the earlier one, when the new one is a reminder, however it opens', async ($, on) => {
+    const ui = await after($, on, OPENED, 'reminder')
     expect(await words(ui)).not.toContain('1 of 2')
     expect(await drawn(ui)).toContain('| Anna |')
   })
 
-  test('when it is only put as still open, even after he has said something', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FULL)
-    await rob($, 'how is it going?')
-    judge.says = SAME
-    await reply($, OPENED)
-    expect(await drawn(await band($))).toContain('| Anna |')
-  })
-
-  test('but gives way to a shorter one written after he spoke', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FULL)
-    judge.says = '{"why": "", "dealt": []}'
-    await rob($, 'what about Leo?')
-    judge.says = SAME
-    await reply($, THIN)
-    const ui = await band($)
-    expect(await drawn(ui)).toContain('in my message above')
+  test('the new one, when it is complete, however short', async ($, on) => {
+    const ui = await after($, on, THIN, 'complete')
     expect(await words(ui)).not.toContain('1 of 2')
+    expect(await drawn(ui)).toContain('in my message above')
   })
 
-  test('and to a fuller one from background work', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, THIN)
-    judge.says = SAME
-    await reply($, FULL)
-    expect(await drawn(await band($))).toContain('| Anna |')
-    expect(await words(await band($))).not.toContain('1 of 2')
-  })
+  for (const version of ['partial', 'something else']) {
+    test(`both, when the model calls it ${version}`, async ($, on) => {
+      const ui = await after($, on, THIN, version)
+      expect(await words(ui)).toContain('1 of 2')
+      expect(await drawn(ui)).toContain('| Anna |')
+      await press(ui, 'Next')
+      expect(await drawn(await band($))).toContain('in my message above')
+    })
+  }
 })
 
 describe('typing', () => {
@@ -322,30 +305,7 @@ describe('several questions', () => {
 })
 
 describe('a question is never lost', () => {
-  const RISK = '**Needs you**\n\n- Merging also deletes 212 shared links for good. Merge it?\n  1. No (recommended)\n  2. Yes'
   const PAIR = '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No\n- Which day?\n  1. Monday (recommended)\n  2. Friday'
-  const MORE = SAME.replace('false', 'true')
-
-  test('a shorter repeat from background work that says something new stays beside the full one', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FULL)
-    judge.says = MORE
-    await reply($, RISK)
-    const ui = await band($)
-    expect(await words(ui)).toContain('1 of 2')
-    await press(ui, 'Next')
-    expect(await drawn(await band($))).toContain('212 shared links')
-  })
-
-  test('one that opens "Still open" and says something new takes over after he spoke', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FULL)
-    await rob($, 'and the links?')
-    judge.says = MORE
-    await reply($, OPENED)
-    expect(await words(await band($))).not.toContain('1 of 2')
-    expect(await drawn(await band($))).toContain('a beginner and a sore Achilles')
-  })
 
   test('one closed by mistake can be reopened while another is open', async ($, on) => {
     const { reply, judge, submitted } = engine(on)
@@ -361,6 +321,32 @@ describe('a question is never lost', () => {
     await press(await band($), 'Yes')
     await press(await band($), 'Monday')
     expect(submitted.at(-1)).toBe('Ship it?\nYes\n\nWhich day?\nMonday')
+  })
+
+  test('and still after Claude asks something new, or he folds the box, but not once it is asked again', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, PAIR)
+    judge.says = '{"why": "", "dealt": [1]}'
+    await rob($, 'hm')
+    await reply($, '**Needs you**\n- Which shoes?\n  1. Red (recommended)\n  2. Blue')
+    expect(await words(await band($))).toContain('Your message closed 1 question.')
+    await press(await band($), 'Hide')
+    expect(await labels(await band($))).toEqual(['Show', 'Reopen', 'OK'])
+    await reply($, '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No')
+    expect(await labels(await band($))).not.toContain('Reopen')
+    expect(await words(await band($))).toContain('1 of 3')
+  })
+
+  test('one closed and then asked again beside another is open once, with nothing to reopen', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No')
+    judge.says = '{"why": "", "dealt": [1]}'
+    await rob($, 'hm')
+    await reply($, 'Yes?')
+    expect(await labels(await band($))).toEqual(['Reopen', 'OK'])
+    await reply($, PAIR)
+    expect(await labels(await band($))).not.toContain('Reopen')
+    expect(await words(await band($))).toContain('1 of 2')
   })
 
   test('two messages that each close one of a pair leave one ask to reopen', async ($, on) => {
@@ -434,93 +420,9 @@ describe('what stays whole in the chat', () => {
     const texts = [1, 2, 3].map(n => `**Needs you**\n- Merge PR ${n}?`)
     for (const text of texts) {
       await reply($, text)
-      await press(await $.ui.mount({ plugin: 'needs-you', surface: 'mobile', component: 'AssistantMessage', props: { text } }), 'Dismiss')
+      await press(await $.ui.mount({ plugin: 'needs-you', surface: 'mobile', component: 'AssistantMessage', props: { text, isFirstOfReply: true } }), 'Dismiss')
     }
     for (const text of texts) expect(await isWhole($, text)).toBe(false)
-  })
-})
-
-describe('whose turn it is', () => {
-  const keeps = async ($: any, kit: any) => {
-    kit.judge.says = SAME
-    await kit.reply($, THIN)
-    return drawn(await band($))
-  }
-
-  test('a slash command does not make the next background turn his', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    await $.prompt.submit({ text: '/model', origin: { kind: 'composer' }, command: { name: 'model' } })
-    expect(await keeps($, kit)).toContain('| Anna |')
-  })
-
-  test('nor does what another session sends', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    await $.prompt.submit({ text: 'The build is green.', origin: { kind: 'peer' } })
-    expect(await keeps($, kit)).toContain('| Anna |')
-  })
-
-  /** A background turn that starts with this text and ends by asking again in less. */
-  const background = async ($: any, kit: any, text: string, during?: () => Promise<unknown>) => {
-    await $.turn.start({ text, turnId: 'b2' })
-    await during?.()
-    kit.judge.says = SAME
-    kit.last.text = THIN
-    await $.turn.complete({ answer: THIN, durationMs: 1, isAborted: false, turnId: 'b2', reason: 'answer' })
-    await kit.clock.advance(1)
-    return drawn(await band($))
-  }
-
-  for (const [what, typed, starts] of [
-    ['one that starts ahead of what he typed', 'what about Leo?', 'The build is green.'],
-    ['one with his word inside another', 'yes', 'It ran yesterday.'],
-  ] as const) {
-    test(`nor is ${what}`, async ($, on) => {
-      const kit = engine(on)
-      await kit.reply($, FULL)
-      await rob($, typed)
-      expect(await background($, kit, starts)).toContain('| Anna |')
-    })
-  }
-
-  test('nor is one that says again what he said before', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    await rob($, 'go on')
-    await kit.reply($, 'Going on.')
-    expect(await background($, kit, 'go on')).toContain('| Anna |')
-  })
-
-  test('nor is one that says what he typed and was refused', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    kit.hold.isRefusing = true
-    await rob($, 'go on').catch(() => {})
-    kit.hold.isRefusing = false
-    expect(await background($, kit, 'go on')).toContain('| Anna |')
-  })
-
-  test('his own turn stays his when an agent starts inside it', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    await rob($, 'what about Leo?')
-    expect(await background($, kit, 'first\nwhat about Leo?', () => $.turn.start({ text: 'Look at Leo.', turnId: 'a1', agentId: 'agent-1' }))).toContain('in my message above')
-  })
-
-  test('nor does what he types while it runs, which makes the turn after it his', async ($, on) => {
-    const kit = engine(on)
-    await kit.reply($, FULL)
-    await $.turn.start({ text: '<task-notification>\nwhat about Leo\n</task-notification>', turnId: 'b1' })
-    kit.judge.says = NONE
-    await rob($, 'what about Leo?')
-    kit.judge.says = SAME
-    kit.last.text = THIN
-    await $.turn.complete({ answer: THIN, durationMs: 1, isAborted: false, turnId: 'b1', reason: 'answer' })
-    await kit.clock.advance(1)
-    expect(await drawn(await band($))).toContain('| Anna |')
-    await kit.reply($, THIN)
-    expect(await drawn(await band($))).toContain('in my message above')
   })
 })
 

@@ -332,7 +332,7 @@ export function readSection(section: string): { intro: string; items: Item[] } {
 }
 
 /** How Claude opens a question it asks again: `Still open:`, or `Still open from my last message:`. */
-export const STILL_OPEN = /^[*_\s]*still open\b[^:.?]*[:.][*_\s]*/i
+const STILL_OPEN = /^[*_\s]*still open\b[^:.?]*[:.][*_\s]*/i
 
 /** An item as it reads, whatever its spacing, capitals and emphasis, and whichever choice is recommended. */
 const wordingOf = (item: Item) =>

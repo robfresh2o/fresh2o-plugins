@@ -1,7 +1,7 @@
 /** What is still open, kept with the conversation, and the changes made to it. */
 
 import type { Ask, Asks } from '../types'
-import { STILL_OPEN, askOf, isSame, readSection } from './section'
+import { askOf, isSame, readSection } from './section'
 
 /** Markdown's own limit per element. A reply with a longer part is left to the engine. */
 export const MARKDOWN_LIMIT = 10000
@@ -119,16 +119,21 @@ export function withAsk(asks: Asks, section: string): Asks {
   // What he has turned to stays, since he may be reading it above the prompt as the reply lands. An older
   // section with nothing left but what this one asks again is a line in the chat from now on.
   const again = goneFrom(older, others.open.map(one => one.section))
-  const { closed: _, ...rest } = withFolded(withFolded(older, again, true), [section], false)
-  return { ...rest, open: [...older.open, ask].slice(-MOST_OPEN), closed: [], isFolded: false }
+  // What a message closed can still be reopened, but for what is asked again here.
+  const closed = older.closed.flatMap((one): Ask[] => {
+    const { items } = readSection(one.section)
+    const left = openItems(one).filter(place => !fresh.some(item => items[place] !== undefined && isSame(item, items[place])))
+    return left.length === 0 ? [] : [{ ...one, done: items.flatMap((_, i) => (left.includes(i) ? [] : [i])) }]
+  })
+  return { ...withFolded(withFolded(older, again, true), [section], false), open: [...older.open, ask].slice(-MOST_OPEN), closed, isFolded: false }
 }
 
 /** An item still waiting for Rob, with what the model is told of it. */
-export type Waiting = { section: string; item: number; text: string; body: string }
+export type Waiting = { section: string; item: number; text: string }
 
 export function waitingIn(ask: Ask): Waiting[] {
   const { intro, items } = readSection(ask.section)
-  return openItems(ask).map(item => ({ section: ask.section, item, text: [intro, items[item]?.text ?? ''].filter(part => part !== '').join('\n'), body: items[item]?.body ?? '' }))
+  return openItems(ask).map(item => ({ section: ask.section, item, text: [intro, items[item]?.text ?? ''].filter(part => part !== '').join('\n') }))
 }
 
 /** What a new section asks, while it waits. */
@@ -143,40 +148,36 @@ export function earlierThan(asks: Asks, section: string): Waiting[] {
 }
 
 /**
- * Items of an open section that an item of a newer one, `by`, puts again. `saysMore` is whether the newer
- * one has any fact, risk, choice or recommendation that the earlier one lacks.
+ * What a newer version of a question is to the earlier one: `complete` can be answered from by itself,
+ * `reminder` says nothing the earlier one doesn't, and `partial` says something new but leaves out what the
+ * earlier one gave.
  */
-export type Repeat = { by: number; section: string; item: number; saysMore: boolean }
+export type Version = 'complete' | 'reminder' | 'partial'
 
-/** How much of the earlier version a repeat must run to, before it takes its place unasked. */
-const FULL_ENOUGH = 0.9
+/** An item of an open section that an item of a newer one, `by`, puts again. */
+export type Repeat = { by: number; section: string; item: number; version: Version }
 
 /**
- * The asks once these earlier items are known to be asked again, each by one item of the section.
- *
- * After something Rob said the new one stays, which has his point worked in. In a turn he did not start,
- * a new one that says as much stays. A shorter one goes, because background work had Claude ask again in a
- * line, and the line took the place of the version he could answer from. But a shorter one with something
- * new in it is neither: both stay, since each has what the other lacks. One put as "still open" is taken
- * for a shorter one whoever started the turn.
+ * The asks once these earlier items are known to be asked again, each by one item of the section. A
+ * complete version takes the place of the earlier one. A reminder goes: background work had Claude ask
+ * again in a line, and the line took the place of the version Rob could answer from. With a partial one
+ * both stay, since each has what the other lacks.
  *
  * Only what still waits counts, on both sides, since he may have dealt with either meanwhile. Null when
  * nothing is left to do.
  */
-export function withRepeats(asks: Asks, section: string, repeats: Repeat[], isRobs: boolean): Asks | null {
+export function withRepeats(asks: Asks, section: string, repeats: Repeat[]): Asks | null {
   const fresh = freshIn(asks, section)
   const earlier = earlierThan(asks, section)
   const still = repeats.flatMap(one => {
     const by = fresh.find(({ item }) => item === one.by)
     const old = earlier.find(({ section, item }) => section === one.section && item === one.item)
-    return by === undefined || old === undefined ? [] : [{ by, old, saysMore: one.saysMore }]
+    return by === undefined || old === undefined ? [] : [{ by, old, version: one.version }]
   })
   const gone = fresh.flatMap(by => {
     const pairs = still.filter(one => one.by === by)
-    const isShorter = (old: Waiting) => STILL_OPEN.test(by.body) || (!isRobs && by.text.length < old.text.length * FULL_ENOUGH)
-    if (!pairs.some(({ old }) => isShorter(old))) return pairs.map(({ old }) => old)
-    if (pairs.every(({ saysMore }) => !saysMore)) return [by]
-    return isRobs ? pairs.map(({ old }) => old) : []
+    if (pairs.length > 0 && pairs.every(({ version }) => version === 'reminder')) return [by]
+    return pairs.filter(({ version }) => version === 'complete').map(({ old }) => old)
   })
   if (gone.length === 0) return null
   const left = gone.reduce((now, one) => move(now, one.section, [one.item], 'done'), asks)
