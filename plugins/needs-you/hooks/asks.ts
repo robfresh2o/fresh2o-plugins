@@ -17,6 +17,30 @@ export function turnTo(asks: Asks, at: Asks['at']): Asks {
   return at === undefined ? rest : { ...rest, at }
 }
 
+/** A short key for a section, from its words. */
+export function keyOf(section: string): string {
+  let hash = 5381
+  for (const char of section) hash = (hash * 33 + (char.codePointAt(0) ?? 0)) >>> 0
+  return hash.toString(36)
+}
+
+/** The most sections remembered as folded. The oldest open up again. */
+const MOST_FOLDED = 200
+
+/** The asks with these sections folded to a line in the chat, or not. */
+export function withFolded(asks: Asks, sections: string[], isFolded: boolean): Asks {
+  const keys = [...new Set(sections.map(keyOf))]
+  const others = (asks.folded ?? []).filter(key => !keys.includes(key))
+  const folded = isFolded ? [...others, ...keys].slice(-MOST_FOLDED) : others
+  const { folded: _, ...rest } = asks
+  return folded.length === 0 ? rest : { ...rest, folded }
+}
+
+/** Those of these sections that are open no more. */
+export function goneFrom(asks: Asks, sections: string[]): string[] {
+  return sections.filter(section => !asks.open.some(ask => ask.section === section))
+}
+
 /** The most asks kept open at once. The oldest go first. */
 const MOST_OPEN = 8
 
@@ -92,13 +116,11 @@ export function withAsk(asks: Asks, section: string): Asks {
     sending: [...new Set(waiting.map(({ place }) => place))],
     picks: Object.fromEntries(waiting.flatMap(({ place, choice }) => (choice === undefined ? [] : [[String(place), choice]]))),
   }
-  // What he has turned to stays, since he may be reading it above the prompt as the reply lands.
-  return {
-    ...older,
-    open: [...older.open, ask].slice(-MOST_OPEN),
-    closed: [],
-    isFolded: false,
-  }
+  // What he has turned to stays, since he may be reading it above the prompt as the reply lands. An older
+  // section with nothing left but what this one asks again is a line in the chat from now on.
+  const again = goneFrom(older, others.open.map(one => one.section))
+  const { closed: _, ...rest } = withFolded(withFolded(older, again, true), [section], false)
+  return { ...rest, open: [...older.open, ask].slice(-MOST_OPEN), closed: [], isFolded: false }
 }
 
 /** An item still waiting for Rob, with what the model is told of it. */
@@ -120,17 +142,24 @@ export function earlierThan(asks: Asks, section: string): Waiting[] {
   return asks.open.slice(0, Math.max(0, at)).flatMap(ask => waitingIn(ask).filter(({ item }) => ask.picks[String(item)] === undefined))
 }
 
-/** Items of an open section that an item of a newer one, `by`, puts again. */
-export type Repeat = { by: number; section: string; item: number }
+/**
+ * Items of an open section that an item of a newer one, `by`, puts again. `saysMore` is whether the newer
+ * one has any fact, risk, choice or recommendation that the earlier one lacks.
+ */
+export type Repeat = { by: number; section: string; item: number; saysMore: boolean }
 
 /** How much of the earlier version a repeat must run to, before it takes its place unasked. */
 const FULL_ENOUGH = 0.9
 
 /**
- * The asks once these earlier items are known to be asked again, each by one item of the section. One
- * version stays on the screen. After something Rob said, that is the new one, which has his point worked
- * in. In a turn he did not start it is the earlier one, unless the new one says as much: background work
- * had Claude ask again in a line, and the line took the place of the version he could answer from.
+ * The asks once these earlier items are known to be asked again, each by one item of the section.
+ *
+ * After something Rob said the new one stays, which has his point worked in. In a turn he did not start,
+ * a new one that says as much stays. A shorter one goes, because background work had Claude ask again in a
+ * line, and the line took the place of the version he could answer from. But a shorter one with something
+ * new in it is neither: both stay, since each has what the other lacks. One put as "still open" is taken
+ * for a shorter one whoever started the turn.
+ *
  * Only what still waits counts, on both sides, since he may have dealt with either meanwhile. Null when
  * nothing is left to do.
  */
@@ -140,16 +169,18 @@ export function withRepeats(asks: Asks, section: string, repeats: Repeat[], isRo
   const still = repeats.flatMap(one => {
     const by = fresh.find(({ item }) => item === one.by)
     const old = earlier.find(({ section, item }) => section === one.section && item === one.item)
-    return by === undefined || old === undefined ? [] : [{ by, old }]
+    return by === undefined || old === undefined ? [] : [{ by, old, saysMore: one.saysMore }]
   })
-  if (still.length === 0) return null
-  const isThin = (by: Waiting, old: Waiting) => STILL_OPEN.test(by.body) || (!isRobs && by.text.length < old.text.length * FULL_ENOUGH)
-  // One question split in several is asked anew. Only a repeat of one by one can be the thinner.
-  const isKept = ({ by, old }: { by: Waiting; old: Waiting }) => isThin(by, old) && still.filter(one => one.by.item === by.item).every(one => isThin(by, one.old))
-  return still.reduce((now, pair) => {
-    const gone = isKept(pair) ? pair.by : pair.old
-    return move(now, gone.section, [gone.item], 'done')
-  }, asks)
+  const gone = fresh.flatMap(by => {
+    const pairs = still.filter(one => one.by === by)
+    const isShorter = (old: Waiting) => STILL_OPEN.test(by.body) || (!isRobs && by.text.length < old.text.length * FULL_ENOUGH)
+    if (!pairs.some(({ old }) => isShorter(old))) return pairs.map(({ old }) => old)
+    if (pairs.every(({ saysMore }) => !saysMore)) return [by]
+    return isRobs ? pairs.map(({ old }) => old) : []
+  })
+  if (gone.length === 0) return null
+  const left = gone.reduce((now, one) => move(now, one.section, [one.item], 'done'), asks)
+  return withFolded(left, goneFrom(left, gone.map(one => one.section)), true)
 }
 
 /**
@@ -201,7 +232,10 @@ export function closeItems(asks: Asks, dealt: Settled[]): Asks {
     return [{ section, done: readSection(section).items.flatMap((_, i) => (left.includes(i) ? [] : [i])), sending: [], picks: {} }]
   })
   const open = closed.reduce((now, ask) => move(now, ask.section, openItems(ask), 'done'), asks)
-  return { ...open, closed: [...asks.closed, ...closed] }
+  // Two messages can each close part of one section, which is still one ask to reopen.
+  const both = (one: Ask): Ask => ({ ...one, done: one.done.filter(item => !closed.some(other => other.section === one.section && isOpen(other, item))) })
+  const fresh = closed.filter(ask => !asks.closed.some(one => one.section === ask.section))
+  return { ...open, closed: [...asks.closed.map(both), ...fresh] }
 }
 
 /** The asks with what a message closed open again, each in its own section if that is still there. */

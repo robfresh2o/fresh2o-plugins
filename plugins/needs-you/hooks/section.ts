@@ -233,7 +233,11 @@ function plainItem(block: string[]): Item {
   const text = block.join('\n').trim()
   const lead = text.replace(TOP_BULLET, '').split(/\n\s*\n|\n\s*(?:[-*+]|\d+[.)])\s/)[0] ?? ''
   const question = lead.replace(/\s+/g, ' ').trim()
-  return { text, body: bodyOf(block), question, choices: [], note: '', kind: /\?[*_`)"']*$/.test(question) ? 'question' : 'action' }
+  const body = bodyOf(block)
+  // The question can open the item, or come at the end of it under a title and some background.
+  const last = blocksOf(body).pop() ?? ''
+  const isAsking = [question, LIST_OR_INDENT.test(last) || last.startsWith('|') ? '' : last].some(part => /\?[*_`)"']*$/.test(part.trimEnd()))
+  return { text, body, question, choices: [], note: '', kind: isAsking ? 'question' : 'action' }
 }
 
 /**

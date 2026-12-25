@@ -3,7 +3,7 @@ import { dealtIn } from './repeats'
 import { blocksOf } from './section'
 
 const NONE = '{"why": "", "repeats": []}'
-const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1}]}'
+const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1, "newSaysMore": false}]}'
 
 const FULL = [
   '**Needs you**',
@@ -38,11 +38,16 @@ function engine(on: any) {
   const judge: { says: string; once?: string; isBlocked?: boolean; fails?: boolean; before?: () => Promise<unknown> } = { says: NONE }
   const clock = mock.clock(on)
   on('turn.complete', () => ({ text: last.text }))
+  on('turn.start', (_$: unknown, e: any) => ({ turnId: e.turnId }))
+  /** The prompts that have gone in since the last turn began, which the next one starts with. */
+  let entered: string[] = []
   /** Holds a prompt back, as a turn under way does. */
-  const hold: { until?: Promise<void> } = {}
+  const hold: { until?: Promise<void>; isRefusing?: boolean } = {}
   on('prompt.submit', async (_$: unknown, e: any) => {
     await hold.until
+    if (hold.isRefusing) return { drop: 'no' }
     submitted.push(e.text)
+    entered.push(e.text)
     notes.push(e.context)
     return e
   })
@@ -62,9 +67,12 @@ function engine(on: any) {
     judge,
     asked,
     submitted,
+    clock,
     notes,
     reply: async ($: any, text: string) => {
       last.text = text
+      await $.turn.start({ text: entered.join('\n\n'), turnId: 't1' })
+      entered = []
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
       await clock.advance(1)
       await clock.settle?.()
@@ -310,6 +318,209 @@ describe('several questions', () => {
     await reply($, PAIR)
     for (const label of ['Yes, build it', 'Yes', 'Monday']) await press(await band($), label)
     expect(submitted).toEqual(['When should an injury close? Does that cover it?\nYes, build it\n\nShip it?\nYes\n\nWhich day?\nMonday'])
+  })
+})
+
+describe('a question is never lost', () => {
+  const RISK = '**Needs you**\n\n- Merging also deletes 212 shared links for good. Merge it?\n  1. No (recommended)\n  2. Yes'
+  const PAIR = '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No\n- Which day?\n  1. Monday (recommended)\n  2. Friday'
+  const MORE = SAME.replace('false', 'true')
+
+  test('a shorter repeat from background work that says something new stays beside the full one', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, FULL)
+    judge.says = MORE
+    await reply($, RISK)
+    const ui = await band($)
+    expect(await words(ui)).toContain('1 of 2')
+    await press(ui, 'Next')
+    expect(await drawn(await band($))).toContain('212 shared links')
+  })
+
+  test('one that opens "Still open" and says something new takes over after he spoke', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, FULL)
+    await rob($, 'and the links?')
+    judge.says = MORE
+    await reply($, OPENED)
+    expect(await words(await band($))).not.toContain('1 of 2')
+    expect(await drawn(await band($))).toContain('a beginner and a sore Achilles')
+  })
+
+  test('one closed by mistake can be reopened while another is open', async ($, on) => {
+    const { reply, judge, submitted } = engine(on)
+    await reply($, PAIR)
+    judge.says = '{"why": "", "dealt": [1]}'
+    await rob($, 'hm')
+    await reply($, 'Yes?')
+    const ui = await band($)
+    expect(await words(ui)).toContain('Your message closed 1 question.')
+    expect(await labels(ui)).toEqual(['Hide', 'Dismiss', 'Reopen', 'OK', 'Monday', 'Friday'])
+    await press(ui, 'Reopen')
+    expect(await words(await band($))).toContain('1 of 2')
+    await press(await band($), 'Yes')
+    await press(await band($), 'Monday')
+    expect(submitted.at(-1)).toBe('Ship it?\nYes\n\nWhich day?\nMonday')
+  })
+
+  test('two messages that each close one of a pair leave one ask to reopen', async ($, on) => {
+    const { reply, judge, submitted, clock } = engine(on)
+    await reply($, PAIR)
+    judge.says = '{"why": "", "dealt": [1]}'
+    await rob($, 'one')
+    await rob($, 'two')
+    // The second is judged on what was open when it was sent, which was still both.
+    let calls = 0
+    judge.before = async () => void (judge.once = `{"why": "", "dealt": [${++calls}]}`)
+    await clock.advance(1)
+    expect(await words(await band($))).toContain('Your message closed 2 questions.')
+    await press(await band($), 'Reopen')
+    expect(await words(await band($))).toContain('1 of 2')
+    await press(await band($), 'Yes')
+    await press(await band($), 'Monday')
+    expect(submitted.at(-1)).toBe('Ship it?\nYes\n\nWhich day?\nMonday')
+  })
+
+  test('a section the box never held is whole in the chat', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, 'All done.')
+    expect(await drawn(await chat($, FULL))).toContain('| Anna |')
+    expect(await labels(await chat($, FULL))).toEqual(['Hide', 'Reopen'])
+  })
+
+  test('a question in words under a title has no Done to press', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\n\n- **A name for the group**\n\n  It has twelve runners.\n\n  What should it be called?')
+    expect(await labels(await band($))).toEqual(['Hide', 'Dismiss'])
+  })
+})
+
+describe('what stays whole in the chat', () => {
+  const SHIP = '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No'
+  const DAY = '\n- Which day?\n  1. Monday (recommended)\n  2. Friday'
+  const isWhole = async ($: any, text: string) => (await drawn(await chat($, text))) !== ''
+
+  test('not one whose question is put again word for word in a later reply', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, SHIP)
+    await reply($, SHIP + DAY)
+    expect(await isWhole($, SHIP)).toBe(false)
+    await press(await band($), 'Yes')
+    await press(await band($), 'Monday')
+    expect(await isWhole($, SHIP)).toBe(false)
+    expect(await isWhole($, SHIP + DAY)).toBe(true)
+  })
+
+  test('one dismissed, asked again and then answered', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, SHIP)
+    await press(await band($), 'Dismiss')
+    expect(await isWhole($, SHIP)).toBe(false)
+    await reply($, SHIP)
+    await press(await band($), 'Yes')
+    expect(await isWhole($, SHIP)).toBe(true)
+  })
+
+  test('one with a question dismissed and the other answered', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, SHIP + DAY)
+    await press(await band($), 'Dismiss')
+    await press(await band($), 'Monday')
+    expect(await isWhole($, SHIP + DAY)).toBe(true)
+  })
+
+  test('not those dismissed from the box in a reply, however many', async ($, on) => {
+    const { reply } = engine(on)
+    const texts = [1, 2, 3].map(n => `**Needs you**\n- Merge PR ${n}?`)
+    for (const text of texts) {
+      await reply($, text)
+      await press(await $.ui.mount({ plugin: 'needs-you', surface: 'mobile', component: 'AssistantMessage', props: { text } }), 'Dismiss')
+    }
+    for (const text of texts) expect(await isWhole($, text)).toBe(false)
+  })
+})
+
+describe('whose turn it is', () => {
+  const keeps = async ($: any, kit: any) => {
+    kit.judge.says = SAME
+    await kit.reply($, THIN)
+    return drawn(await band($))
+  }
+
+  test('a slash command does not make the next background turn his', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    await $.prompt.submit({ text: '/model', origin: { kind: 'composer' }, command: { name: 'model' } })
+    expect(await keeps($, kit)).toContain('| Anna |')
+  })
+
+  test('nor does what another session sends', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    await $.prompt.submit({ text: 'The build is green.', origin: { kind: 'peer' } })
+    expect(await keeps($, kit)).toContain('| Anna |')
+  })
+
+  /** A background turn that starts with this text and ends by asking again in less. */
+  const background = async ($: any, kit: any, text: string, during?: () => Promise<unknown>) => {
+    await $.turn.start({ text, turnId: 'b2' })
+    await during?.()
+    kit.judge.says = SAME
+    kit.last.text = THIN
+    await $.turn.complete({ answer: THIN, durationMs: 1, isAborted: false, turnId: 'b2', reason: 'answer' })
+    await kit.clock.advance(1)
+    return drawn(await band($))
+  }
+
+  for (const [what, typed, starts] of [
+    ['one that starts ahead of what he typed', 'what about Leo?', 'The build is green.'],
+    ['one with his word inside another', 'yes', 'It ran yesterday.'],
+  ] as const) {
+    test(`nor is ${what}`, async ($, on) => {
+      const kit = engine(on)
+      await kit.reply($, FULL)
+      await rob($, typed)
+      expect(await background($, kit, starts)).toContain('| Anna |')
+    })
+  }
+
+  test('nor is one that says again what he said before', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    await rob($, 'go on')
+    await kit.reply($, 'Going on.')
+    expect(await background($, kit, 'go on')).toContain('| Anna |')
+  })
+
+  test('nor is one that says what he typed and was refused', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    kit.hold.isRefusing = true
+    await rob($, 'go on').catch(() => {})
+    kit.hold.isRefusing = false
+    expect(await background($, kit, 'go on')).toContain('| Anna |')
+  })
+
+  test('his own turn stays his when an agent starts inside it', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    await rob($, 'what about Leo?')
+    expect(await background($, kit, 'first\nwhat about Leo?', () => $.turn.start({ text: 'Look at Leo.', turnId: 'a1', agentId: 'agent-1' }))).toContain('in my message above')
+  })
+
+  test('nor does what he types while it runs, which makes the turn after it his', async ($, on) => {
+    const kit = engine(on)
+    await kit.reply($, FULL)
+    await $.turn.start({ text: '<task-notification>\nwhat about Leo\n</task-notification>', turnId: 'b1' })
+    kit.judge.says = NONE
+    await rob($, 'what about Leo?')
+    kit.judge.says = SAME
+    kit.last.text = THIN
+    await $.turn.complete({ answer: THIN, durationMs: 1, isAborted: false, turnId: 'b1', reason: 'answer' })
+    await kit.clock.advance(1)
+    expect(await drawn(await band($))).toContain('| Anna |')
+    await kit.reply($, THIN)
+    expect(await drawn(await band($))).toContain('in my message above')
   })
 })
 

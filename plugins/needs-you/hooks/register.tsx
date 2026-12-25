@@ -24,7 +24,7 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeItems, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, reopened, showing, turnTo, waitingIn, withAsk, withMessage, withRepeats } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeItems, decisionsIn, earlierThan, freshIn, goneFrom, isOpen, keyOf, live, move, openItems, picksIn, reopened, showing, turnTo, waitingIn, withAsk, withFolded, withMessage, withRepeats } from './asks'
 import type { Answer, Waiting } from './asks'
 import { DEALT, DEALT_JUDGE, JUDGE, JUDGE_MODEL, REPEATS, dealtIn, dealtPrompt, judgePrompt, repeatsIn } from './repeats'
 import { CLOSER, askOf, blocksOf, drawnOf, isNumbered, readSection, split, titleOf, withoutCloser } from './section'
@@ -128,16 +128,6 @@ function countOf(items: Item[]): string {
   return `${items.length} ${items.length === 1 ? one : many}`
 }
 
-/**
- * A short key for a box above the prompt, from its words. By its place in the list, the next box
- * would take the key as one is answered, and a second press would land on it.
- */
-function keyOf(section: string): string {
-  let hash = 5381
-  for (const char of section) hash = (hash * 33 + (char.codePointAt(0) ?? 0)) >>> 0
-  return hash.toString(36)
-}
-
 /** The items of an ask still waiting for Rob. */
 function itemsLeft(ask: Ask): Item[] {
   const { items } = readSection(ask.section)
@@ -200,16 +190,17 @@ async function submit($: EngineInterface, text: string): Promise<boolean> {
   // Before it goes, since the session works from then on. An answer pressed while it already works
   // waits for that turn to end, so the mark is then for the end of the turn the answer starts.
   const isOwed = await clearDot($)
+  const takeBack = noteSaid(text)
   try {
     const sent = await $.prompt.submit({ text, asUser: true })
     if (sent.drop === undefined) {
-      turn.isRobs = true
       dot.isOwed = isOwed
       return true
     }
   } catch {
     // Refused all the same, and told below.
   }
+  takeBack()
   $.ui.toast('That did not reach Claude, so the question is still open.')
   return false
 }
@@ -233,7 +224,7 @@ async function send($: EngineInterface, sections: string[], choose: (ask: Ask) =
     return sent.reduce((now, { section, answers }) => {
       const picks = Object.fromEntries(answers.map(({ item, choice }) => [String(item), choice]))
       const picked = { ...now, open: now.open.map(ask => (ask.section === section ? { ...ask, picks: { ...ask.picks, ...picks } } : ask)) }
-      return withShown(move(picked, section, answers.map(({ item }) => item), 'sending'), section, true)
+      return move(picked, section, answers.map(({ item }) => item), 'sending')
     }, asks)
   })
   if (!isTaken) return
@@ -257,8 +248,19 @@ async function dismiss($: EngineInterface, change: (asks: Asks) => Asks): Promis
 /** How long the model has to say whether a new ask repeats an open one. */
 const JUDGE_MS = 20000
 
-/** Whether the turn under way, or the last one, answers something Rob said. */
-const turn = { isRobs: false }
+/**
+ * Which turns answer something Rob said. `said` holds his prompts until a turn starts with them, since one he
+ * types while a background turn runs waits for that to end, and doesn't make it his.
+ */
+const turn: { isRobs: boolean; said: string[] } = { isRobs: false, said: [] }
+
+/** Notes a prompt of Rob's on its way in. What it returns takes the note back, if the prompt is refused. */
+function noteSaid(text: string): () => void {
+  turn.said = [...turn.said, text].slice(-10)
+  return () => {
+    turn.said = turn.said.filter(one => one !== text)
+  }
+}
 
 /**
  * Leaves one version on the screen of what a new section asks again in other words. Away from the turn, so
@@ -276,7 +278,7 @@ async function settleRepeats($: EngineInterface, section: string, isRobs: boolea
     const repeats = repeatsIn(answer.text, earlier.length, fresh.length).flatMap(pair => {
       const one = earlier[pair.earlier]
       const by = fresh[pair.fresh]
-      return one === undefined || by === undefined ? [] : [{ by: by.item, section: one.section, item: one.item }]
+      return one === undefined || by === undefined ? [] : [{ by: by.item, section: one.section, item: one.item, saysMore: pair.saysMore }]
     })
     if (repeats.length > 0) await changeAsks($, now => withRepeats(now, section, repeats, isRobs))
   } catch {
@@ -297,10 +299,7 @@ async function settleDealt($: EngineInterface, message: string, waiting: Waiting
     const dealt = dealtIn(answer.text, waiting.length).flatMap(place => waiting[place] ?? [])
     if (dealt.length === 0) return
     const sections = [...new Set(dealt.map(({ section }) => section))]
-    await changeAsks($, now => {
-      const closed = closeItems(now, sections.map(section => ({ section, items: dealt.filter(one => one.section === section).map(({ item }) => item) })))
-      return sections.reduce((asks, section) => withShown(asks, section, true), closed)
-    })
+    await changeAsks($, now => closeItems(now, sections.map(section => ({ section, items: dealt.filter(one => one.section === section).map(({ item }) => item) }))))
     dot.isOwed = await clearDot($)
   } catch {
     // The person's settings don't allow the model.
@@ -334,6 +333,15 @@ export const register: Register = on => {
   on('prompt.compose', async (_$, e, next) => {
     const result = await next(e)
     return { ...result, sections: [...result.sections, { id: 'needs-you:rules', text: RULES, scope: 'session' as const }] }
+  })
+
+  // The text a turn starts with holds the prompts it answers, several when they had queued, each on lines of its own.
+  on('turn.start', ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    const isIn = (one: string) => `\n${e.text}\n`.includes(`\n${one}\n`)
+    turn.isRobs = turn.said.some(isIn)
+    turn.said = turn.said.filter(one => !isIn(one))
+    return next(e)
   })
 
   // The final text of a turn is what the deck reads too (`last_assistant_message` at Stop). Only the
@@ -371,9 +379,7 @@ export const register: Register = on => {
   // nothing. A prompt he did not send (a background task, another session, the app's pull request
   // monitor) leaves every ask alone.
   on('prompt.submit', async ($, e, next) => {
-    const isRobs = isFromRob(e.origin, e.text)
-    if (isRobs) turn.isRobs = true
-    if (e.command !== undefined || !isRobs) return next(e)
+    if (e.command !== undefined || !isFromRob(e.origin, e.text)) return next(e)
     let sent = withMessage(NONE, e.text)
     let waiting: Waiting[] = []
     let note: string | null = null
@@ -386,16 +392,19 @@ export const register: Register = on => {
       inFront = waiting.some(one => one.section === front?.section && one.item === front.item) ? front : undefined
       note = noteOf(inFront)
       if (asks.open.length + asks.closed.length === 0) return null
-      return sent.settles.reduce<Asks>((now, { section, items }) => withShown(move(now, section, items, 'sending'), section, true), { ...asks, closed: [] })
+      return sent.settles.reduce<Asks>((now, { section, items }) => move(now, section, items, 'sending'), { ...asks, closed: [] })
     })
     const settle = (to: 'done' | 'open') =>
       changeAsks($, asks => (sent.settles.length === 0 ? null : sent.settles.reduce((now, { section, items }) => move(now, section, items, to), asks)))
+    const takeBack = noteSaid(sent.text)
     try {
       const result = await next({ ...e, text: sent.text, ...(note === null ? {} : { context: [...(e.context ?? []), note] }) })
+      if (result.drop !== undefined) takeBack()
       await settle(result.drop === undefined ? 'done' : 'open')
       if (result.drop === undefined && waiting.length > 0) $.clock.after(0, () => void settleDealt($, e.text, waiting, inFront))
       return result
     } catch (error) {
+      takeBack()
       await settle('open')
       throw error
     }
@@ -409,17 +418,16 @@ export const register: Register = on => {
     const open = live(asks.open)
     const closed = live(asks.closed)
 
-    if (open.length === 0 && closed.length > 0) {
-      const items = closed.flatMap(itemsLeft)
-      return (
-        <Box flexDirection="row" columnGap={1} alignItems="center">
-          <Text dimColor>Your message closed {countOf(items)}.</Text>
-          <Button key="reopen" label="Reopen" onPress={() => changeAsks($, reopened)} />
-          <Button key="forget" label="OK" plain onPress={() => changeAsks($, now => ({ ...now, closed: [] }))} />
-        </Box>
-      )
-    }
+    // Shown beside what is still open too, since the message may have closed one of several by mistake.
+    const offer = closed.length === 0 ? null : (
+      <Box flexDirection="row" columnGap={1} alignItems="center">
+        <Text dimColor>Your message closed {countOf(closed.flatMap(itemsLeft))}.</Text>
+        <Button key="reopen" label="Reopen" onPress={() => changeAsks($, reopened)} />
+        <Button key="forget" label="OK" plain onPress={() => changeAsks($, now => ({ ...now, closed: [] }))} />
+      </Box>
+    )
 
+    if (open.length === 0 && offer !== null) return offer
     if (open.length === 0) return next(e)
     const fold = () => changeAsks($, now => ({ ...now, isFolded: !now.isFolded }))
     if (asks.isFolded) {
@@ -428,6 +436,7 @@ export const register: Register = on => {
           <Text color={BODY} bold>Needs you</Text>
           <Text dimColor>{countOf(open.flatMap(itemsLeft))}</Text>
           <Button key="fold" label="Show" plain onPress={fold} />
+          {offer}
         </Box>
       )
     }
@@ -454,7 +463,10 @@ export const register: Register = on => {
     const { intro } = readSection(section)
     const { heading, text } = drawnOf(item)
     const { Markdown } = $.ui.resolve(e)
-    const drop = () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward()))
+    const drop = () => dismiss($, now => {
+      const left = move(now, section, [shown.item], 'done')
+      return turnTo(withFolded(left, goneFrom(left, [section]), true), onward())
+    })
     return (
       <Box flexDirection="row" columnGap={2}>
         <Box flexShrink={0} alignItems="flex-start">{figure($, e, true)}</Box>
@@ -470,6 +482,7 @@ export const register: Register = on => {
               <Button key={`${keyOf(section)}-dismiss-${shown.item}`} label="Dismiss" plain onPress={drop} />
             </Box>
           </Box>
+          {offer}
           <Box flexDirection="column" rowGap="xs">
             {blocksOf([intro, text].filter(part => part !== '').join('\n\n')).map((block, i) => <Markdown key={`block-${i}`} text={block} />)}
           </Box>
@@ -490,40 +503,31 @@ export const register: Register = on => {
     }
     const asks = await readAsks($)
     const { Box, Text, Markdown, Button } = $.ui.resolve(e)
-    // The box above the prompt has all of it, so here a line with its title stands in while it is open. Once Rob
-    // has answered, the whole of it is here, as the record of what his answer was to. One he dismissed, or
-    // that was asked again since, stays a line, or the chat fills with copies. A phone may keep those rows out of sight, and VS Code is untried, so there an open one is
-    // drawn in the reply.
+    // The box above the prompt has all of it, so here a line with its title stands in while it is open. After
+    // that the whole of it is here, as the record of what Rob answered. One he dismissed, or that was asked
+    // again since, stays a line, or the chat fills with copies. One the box never held is whole, since it is
+    // nowhere else. A phone may keep the rows above the prompt out of sight, and VS Code is untried, so there an
+    // open one is drawn in the reply.
     const { section } = found
     const ask = live(asks.open).find(ask => ask.section === section)
-    const isInReply = ask !== undefined && e.surface !== 'desktop' && e.surface !== 'terminal'
-    const isShown = ask === undefined && asks.shown?.includes(keyOf(section)) === true
+    const isLine = ask !== undefined ? e.surface === 'desktop' || e.surface === 'terminal' : section === '' || asks.folded?.includes(keyOf(section)) === true
     const { items } = readSection(section)
     return (
       <Box flexDirection="column">
         {found.before ? <Markdown text={found.before} /> : null}
-        {isInReply || isShown ? (
+        {!isLine ? (
           <Box marginY={1}>{box($, e, asks, section)}</Box>
         ) : (
           <Box flexDirection="row" columnGap={1} marginY={1} alignItems="center">
             <Text color={BODY} bold dimColor={ask === undefined}>Needs you</Text>
             <Text dimColor wrap="truncate-end">{items.length === 0 ? '' : items.length === 1 && items[0] ? titleOf(items[0]) : countOf(items)}</Text>
-            {ask === undefined && section !== '' ? <Button key="show" label="Show" plain onPress={() => changeAsks($, now => withShown(now, section, true))} /> : null}
+            {ask === undefined && section !== '' ? <Button key="show" label="Show" plain onPress={() => changeAsks($, now => withFolded(now, [section], false))} /> : null}
           </Box>
         )}
         {found.after ? <Markdown text={found.after} /> : null}
       </Box>
     )
   })
-}
-
-/** The most sections kept opened up in the chat. The oldest fold to a line again. */
-const MOST_SHOWN = 200
-
-/** The asks with a section's line in the chat opened up, or closed again. */
-function withShown(asks: Asks, section: string, isShown: boolean): Asks {
-  const others = (asks.shown ?? []).filter(key => key !== keyOf(section))
-  return { ...asks, shown: isShown ? [...others, keyOf(section)].slice(-MOST_SHOWN) : others }
 }
 
 /** The creature, or a mark in its place. The terminal hands out an Svg that draws nothing, so the surface decides. */
@@ -628,14 +632,14 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
         const fresh = { section, done: [], sending: [], picks: {} }
         const back = shut ?? fresh
         const again = { ...asks, open: [...asks.open, back], closed: asks.closed.filter(one => one !== shut), isFolded: false }
-        return turnTo(withShown(again, section, false), { section, item: openItems(back)[0] ?? 0 })
+        return turnTo(again, { section, item: openItems(back)[0] ?? 0 })
       })
     return (
       <Box flexDirection="column">
         <Markdown text={section} />
         {isHeld ? <Text dimColor>Your answer goes in as soon as Claude has finished this turn.</Text> : null}
         <Box flexDirection="row" columnGap={1}>
-          <Button key="hide" label="Hide" plain onPress={() => changeAsks($, now => withShown(now, section, false))} />
+          <Button key="hide" label="Hide" plain onPress={() => changeAsks($, now => withFolded(now, [section], true))} />
           {isHeld ? null : <Button key="reopen" label="Reopen" plain onPress={reopen} />}
         </Box>
       </Box>
@@ -651,7 +655,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
         {items.map((item, i) => (isOpen(ask, i) ? <Box key={`item-${i}`}>{row(item, answers(ask, item, i))}</Box> : <Text key={`item-${i}`} dimColor>✓ {titleOf(item)}</Text>))}
         {footer()}
         <Box flexDirection="row">
-          <Button key="dismiss" label="Dismiss" plain onPress={() => dismiss($, asks => ({ ...asks, open: asks.open.filter(one => one.section !== section) }))} />
+          <Button key="dismiss" label="Dismiss" plain onPress={() => dismiss($, asks => withFolded({ ...asks, open: asks.open.filter(one => one.section !== section) }, [section], true))} />
         </Box>
       </Box>
     )

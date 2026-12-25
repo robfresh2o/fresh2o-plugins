@@ -701,19 +701,16 @@ describe('a settled box', () => {
     expect(await labels(await message($, APPLES, 'desktop'))).toEqual(['Show'])
   })
 
-  test('that was opened up is a line while its ask is open again', async ($, on) => {
-    const { reply } = engine(on)
-    await (await message($, APPLES, 'desktop')).press({ key: 'show' })
-    await reply($, APPLES)
-    expect(await (await message($, APPLES, 'desktop')).findAll({ type: 'Markdown' })).toEqual([])
-  })
-
   test('stays opened up when another is, and its line is dim only once settled', async ($, on) => {
     const { reply } = engine(on)
     const isDim = async (text: string) => (await (await message($, text, 'desktop')).find({ type: 'Text', text: 'Needs you' }))?.props.dimColor
     await reply($, APPLES)
     expect(await isDim(APPLES)).toBe(false)
+    await (await message($, FENCE, 'desktop')).press({ key: 'hide' })
     expect(await isDim(FENCE)).toBe(true)
+    await (await message($, FENCE, 'desktop')).press({ key: 'show' })
+    for (const text of [FENCE, THREE]) await (await message($, text, 'desktop')).press({ key: 'hide' })
+    for (const text of [FENCE, THREE]) expect(await labels(await message($, text, 'desktop'))).toEqual(['Show'])
     for (const text of [FENCE, THREE]) await (await message($, text, 'desktop')).press({ key: 'show' })
     for (const text of [FENCE, THREE]) expect(await labels(await message($, text, 'desktop'))).toEqual(['Hide', 'Reopen'])
   })
@@ -847,7 +844,8 @@ describe("the title in the chat's line", () => {
     ['a command', '- Relink the plugin:\n  ```bash\n  make link\n  ```', 'Relink the plugin'],
   ] as const) {
     test(`leaves out ${what} on the lines under it`, async ($, on) => {
-      engine(on)
+      const { reply } = engine(on)
+      await reply($, `**Needs you**\n${text}`)
       expect(await titled($, `**Needs you**\n${text}`)).toBe(title)
     })
   }
@@ -868,10 +866,13 @@ describe("the title in the chat's line", () => {
   })
 
   test('is the first sentence, cut between words when it is long', async ($, on) => {
-    engine(on)
-    const sentence = `The build is slow ${'and slow '.repeat(12)}today`
-    expect(await titled($, `**Needs you**\n- Still open: it is late. Go home.`)).toBe('it is late')
-    expect(await titled($, `**Needs you**\n- ${sentence}. Clear the cache.`)).toBe(`The build is slow ${'and slow '.repeat(7)}and slow…`)
+    const { reply } = engine(on)
+    const late = '**Needs you**\n- Still open: it is late. Go home.'
+    const slow = `**Needs you**\n- The build is slow ${'and slow '.repeat(12)}today. Clear the cache.`
+    await reply($, late)
+    await reply($, slow)
+    expect(await titled($, late)).toBe('it is late')
+    expect(await titled($, slow)).toBe(`The build is slow ${'and slow '.repeat(7)}and slow…`)
   })
 })
 
@@ -994,7 +995,6 @@ describe('reopening', () => {
   test('two quick presses open one box', async ($, on) => {
     engine(on)
     const ui = await message($, APPLES)
-    await ui.press({ key: 'show' })
     await Promise.allSettled([ui.press({ key: 'reopen' }), ui.press({ key: 'reopen' })])
     expect(await labels(await band($))).toEqual(['Hide', 'Dismiss', 'Braeburn', 'Russet'])
     expect((await (await band($)).findAll({ type: 'Text' })).map((one: any) => one.text)).not.toContain('1 of 2')

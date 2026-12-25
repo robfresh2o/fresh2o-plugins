@@ -37,7 +37,7 @@ const TWO = '**Needs you**\n- Which apples should I buy?\n  1. Braeburn (recomme
 const APPLES_AGAIN = '**Needs you**\n- The shop shuts at six. Is it Braeburn or Russet?\n  1. Braeburn (recommended)\n  2. Russet'
 
 /** The first of the earlier ones is put again by the first of the new. */
-const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1}]}'
+const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1, "newSaysMore": false}]}'
 const NONE = '{"why": "", "repeats": []}'
 
 function engine(on: any) {
@@ -48,11 +48,15 @@ function engine(on: any) {
   const judge: { says: string; once?: string; isBlocked?: boolean; fails?: boolean; before?: () => Promise<unknown> } = { says: NONE }
   const clock = mock.clock(on)
   on('turn.complete', () => ({ text: last.text }))
+  on('turn.start', (_$: unknown, e: any) => ({ turnId: e.turnId }))
+  /** The prompts that have gone in since the last turn began, which the next one starts with. */
+  let entered: string[] = []
   /** Holds a prompt back, as a turn under way does. */
   const hold: { until?: Promise<void> } = {}
   on('prompt.submit', async (_$: unknown, e: any) => {
     await hold.until
     submitted.push(e.text)
+    entered.push(e.text)
     return e
   })
   on('model.complete', async (_$: unknown, e: any) => {
@@ -74,6 +78,8 @@ function engine(on: any) {
     submitted,
     reply: async ($: any, text: string) => {
       last.text = text
+      await $.turn.start({ text: entered.join('\n\n'), turnId: 't1' })
+      entered = []
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
       await clock.advance(1)
       await clock.settle?.()
@@ -173,7 +179,7 @@ describe('a question asked again in other words', () => {
   test('a question answered while the model was asked is not answered twice', async ($, on) => {
     const { reply, judge, submitted } = engine(on)
     await reply($, RESTART[0]!)
-    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1}], "dealt": [1, 2]}'
+    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1, "newSaysMore": false}], "dealt": [1, 2]}'
     judge.before = async () => {
       judge.before = undefined
       await $.prompt.submit({ text: 'Not tonight', wait: false, origin: { kind: 'composer' } })
@@ -187,13 +193,16 @@ describe('a question asked again in other words', () => {
   /** The same question again, in far fewer words. */
   const SHORT = '**Needs you**\n\n- Restart the Claude app tonight?\n  1. Yes (recommended)\n  2. Not tonight'
 
-  test('one that asks two at once takes the place of both, though one of them was longer', async ($, on) => {
+  test('one that asks two at once in fewer words than one of them goes, or stays beside them if it says more', async ($, on) => {
     const { reply, judge } = engine(on)
     await reply($, RESTART[0]!)
     await reply($, '**Needs you**\n- Restart it?\n  1. Yes\n  2. No')
-    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1}, {"earlier": 2, "new": 1}]}'
+    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1, "newSaysMore": false}, {"earlier": 2, "new": 1, "newSaysMore": false}]}'
     await reply($, SHORT)
-    expect(await words(await band($))).toEqual(['Needs you', 'Restart the Claude app tonight?'])
+    expect((await words(await band($)))[1]).toBe('1 of 2')
+    judge.says = judge.says.replace('false', 'true')
+    await reply($, SHORT)
+    expect((await words(await band($)))[1]).toBe('1 of 3')
   })
 
   test('a shorter one written after he answered another takes its place, and one from background work after that does not', async ($, on) => {
@@ -211,8 +220,9 @@ describe('a question asked again in other words', () => {
   })
 
   test('an answer from the model is read strictly', () => {
-    expect(repeatsIn('{"why": "Same {thing}.", "repeats": [{"earlier": 2, "new": 1}, {"earlier": 2, "new": 2}, {"earlier": 1, "new": 2}]}', 2, 2)).toEqual([{ earlier: 1, fresh: 0 }, { earlier: 0, fresh: 1 }])
-    expect(repeatsIn(`\`\`\`json\n${SAME}\n\`\`\``, 1, 1)).toEqual([{ earlier: 0, fresh: 0 }])
+    expect(repeatsIn('{"why": "Same {thing}.", "repeats": [{"earlier": 2, "new": 1}, {"earlier": 2, "new": 2}, {"earlier": 1, "new": 2}]}', 2, 2)).toEqual([{ earlier: 1, fresh: 0, saysMore: true }, { earlier: 0, fresh: 1, saysMore: true }])
+    expect(repeatsIn(`\`\`\`json\n${SAME}\n\`\`\``, 1, 1)).toEqual([{ earlier: 0, fresh: 0, saysMore: false }])
+    expect(repeatsIn(SAME.replace('false', '"no"'), 1, 1)).toEqual([{ earlier: 0, fresh: 0, saysMore: true }])
     for (const text of ['', '{"repeats": "1"}', '{"repeats": [1]}', '{"repeats": [null]}', '{"repeats": [{"earlier": 0, "new": 1}]}', '{"repeats": [{"earlier": 1.5, "new": 1}]}', '{"repeats": [{"earlier": 3, "new": 1}]}', '{"repeats": [{"earlier": 1}]}', '{"repeats": [{"earlier": 1, "new": 1}'])
       expect(repeatsIn(text, 2, 2)).toEqual([])
   })
