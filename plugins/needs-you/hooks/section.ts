@@ -96,25 +96,30 @@ export function split(text: string): Split | null {
 
   let end = start
   let isFirst = true
-  while (end < lines.length) {
-    let next = end
-    while (next < lines.length && line(next).trim() === '') next++
-    if (next >= lines.length || BREAK.test(line(next))) break
-    if (!isFirst && !LIST_OR_INDENT.test(line(next))) break
-    // Take the paragraph, and any list item that runs on without a blank line. A fence opened in
-    // it runs to its close, or to the end of the reply if it never closes.
-    end = next
-    let open: string | undefined
-    while (end < lines.length && (open !== undefined || line(end).trim() !== '')) {
-      if (open === undefined && end > next && BREAK.test(line(end))) break
-      const marks = fenceOf(line(end))
-      if (open === undefined) open = marks
-      else if (marks === open) open = undefined
-      end++
+  for (;;) {
+    while (end < lines.length) {
+      let next = end
+      while (next < lines.length && line(next).trim() === '') next++
+      if (next >= lines.length || BREAK.test(line(next))) break
+      if (!isFirst && !LIST_OR_INDENT.test(line(next))) break
+      // Take the paragraph, and any list item that runs on without a blank line. A fence opened in
+      // it runs to its close, or to the end of the reply if it never closes.
+      end = next
+      let open: string | undefined
+      while (end < lines.length && (open !== undefined || line(end).trim() !== '')) {
+        if (open === undefined && end > next && BREAK.test(line(end))) break
+        const marks = fenceOf(line(end))
+        if (open === undefined) open = marks
+        else if (marks === open) open = undefined
+        end++
+      }
+      isFirst = false
     }
-    isFirst = false
+    // Past choices that had broken off, more bullets can follow.
+    const further = choicesEnd(lines, start, end)
+    if (further <= end) break
+    end = further
   }
-  end = Math.max(end, choicesEnd(lines, start, end))
 
   return {
     before: lines.slice(0, at).join('\n').trim(),
@@ -129,7 +134,9 @@ export function split(text: string): Split | null {
  * with it. Only a list with a recommended choice counts, and only before a heading or a rule.
  */
 function choicesEnd(lines: string[], start: number, end: number): number {
-  if (lines.slice(start, end).some(line => RECOMMENDED.test(line))) return end
+  // Only the last bullet can have broken off, since a bullet after it carries the section on.
+  const bullet = lines.slice(start, end).findLastIndex(line => TOP_BULLET.test(line))
+  if (lines.slice(start + Math.max(0, bullet), end).some(line => RECOMMENDED.test(line))) return end
   let fence: string | undefined
   for (let i = end; i < lines.length; i++) {
     const line = lines[i] ?? ''
@@ -247,8 +254,12 @@ function itemOf(block: string[]): Item {
   const indent = indentOf(block[firstChoice] ?? '')
   const isChoice = (line: string) => CHOICE.test(line) && indentOf(line) === indent
   let lastChoice = firstChoice
+  let fence: string | undefined
   block.forEach((line, i) => {
-    if (isChoice(line)) lastChoice = i
+    const marks = fenceOf(line)
+    if (fence === undefined && marks === undefined && isChoice(line)) lastChoice = i
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
   })
   const list = block.slice(firstChoice, lastChoice + 1)
   if (list.some(line => line.trim() !== '' && !isChoice(line))) return plain
@@ -346,11 +357,18 @@ function plainly(text: string): string {
 /** The longest title, where one is made from a sentence. */
 const LONGEST_TITLE = 90
 
+/** The paragraph an item opens with, up to a blank line or to a list, code or a table right under it. */
+function leadOf(body: string): string {
+  const lines = body.split('\n')
+  const end = lines.findIndex((line, i) => i > 0 && (line.trim() === '' || LIST_OR_INDENT.test(line) || /^\s*\|/.test(line)))
+  return (end === -1 ? lines : lines.slice(0, end)).join('\n')
+}
+
 /** What an item is about, for the one line the chat keeps: its bold opening, or as much of its first sentence as fits. */
 export function titleOf(item: Item): string {
   const body = item.body.replace(STILL_OPEN, '')
   const bold = /^(\*\*|__)(.+?)\1/s.exec(body)?.[2]
-  const first = plainly(bold ?? body.split(/\n\s*\n/)[0] ?? '').split(/(?<=[.!?]["')]*)\s+/)[0] ?? ''
+  const first = plainly(bold ?? leadOf(body)).split(/(?<=[.!?]["')]*)\s+/)[0] ?? ''
   const title = first.replace(/[.:]$/, '')
   return title.length <= LONGEST_TITLE ? title : `${title.slice(0, LONGEST_TITLE).replace(/\s+\S*$/, '')}…`
 }

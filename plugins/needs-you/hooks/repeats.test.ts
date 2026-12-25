@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { repeatsIn } from './repeats'
+import { dealtPrompt, repeatsIn } from './repeats'
 
 /** One question asked four times over a minute of background work, as real replies worded it. */
 const RESTART = [
@@ -67,6 +67,7 @@ function engine(on: any) {
   on('ui.render', ($: any, e: any) => $.ui.resolve(e).Text({ children: 'engine' }))
   return {
     last,
+    clock,
     hold,
     judge,
     asked,
@@ -88,54 +89,36 @@ const band = ($: any, bodyColumns = 120) =>
     props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns, scroll: { offset: 0, bodyRows: 20 }, view: {} },
   })
 const labels = async (ui: any) => (await ui.findAll({ type: 'Button' })).map((b: any) => b.props.label)
-/** The plain text drawn, less the row the engine draws beneath. */
-const words = async (ui: any) => (await ui.findAll({ type: 'Text' })).map((one: any) => one.text).filter((text: string) => text !== 'engine')
+/** What is drawn to read: the plain text, less the row the engine draws beneath, then the Markdown. */
+const words = async (ui: any) => {
+  const found = [...(await ui.findAll({ type: 'Text' })), ...(await ui.findAll({ type: 'Markdown' }))]
+  return found.map((one: any) => one.text).filter((text: string) => text !== 'engine')
+}
 const press = async (ui: any, label: string) => ui.press({ key: (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === label)?.props.key })
 
 describe('a question asked again in other words', () => {
-  test('four askings of one question leave one, and one answer goes', async ($, on) => {
+  test('four askings of one question leave the fullest, and one answer goes', async ($, on) => {
     const { reply, judge, submitted } = engine(on)
     judge.says = SAME
     for (const text of RESTART) await reply($, text)
     const ui = await band($)
-    expect(await words(ui)).not.toContain('1 of 4')
-    expect(await labels(ui)).toContain('Show the 3 earlier ones this replaced')
-    await ui.press({ key: (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === '2')?.props.key })
-    expect(submitted).toHaveLength(1)
-    expect(submitted[0]).toMatch(/^Still open from before: .*\nNot tonight, carry on$/)
+    const drawn = await words(ui)
+    expect(drawn.slice(0, 2)).toEqual(['Needs you', expect.stringMatching(/^This is a good time to restart the Claude app\./)])
+    expect(await labels(ui)).toEqual(['Hide', 'Dismiss', '1', '2'])
+    await press(ui, '2')
+    expect(submitted).toEqual(['This is a good time to restart the Claude app. Do you want to restart tonight?\nNot tonight, carry on'])
     expect(await labels(await band($))).toEqual([])
   })
 
-  test('the ones it replaced come back when asked for', async ($, on) => {
-    const { reply, judge } = engine(on)
-    judge.says = SAME
-    for (const text of RESTART) await reply($, text)
-    const ui = await band($)
-    await press(ui, 'Show the 3 earlier ones this replaced')
-    const open = await band($)
-    expect((await words(open)).some((text: string) => / of 4$/.test(text))).toBe(true)
-    expect((await labels(open)).some((label: string) => label.startsWith('Show the'))).toBe(false)
-  })
-
-  test('only the item asked again goes, and comes back to its own box', async ($, on) => {
+  test('only the item asked again goes', async ($, on) => {
     const { reply, judge } = engine(on)
     await reply($, TWO)
     judge.says = SAME
     await reply($, APPLES_AGAIN)
-    expect(await words(await band($))).toContain('1 of 2')
     const ui = await band($)
-    if (!(await labels(ui)).includes('Show the earlier one this replaced')) await press(ui, 'Next')
-    await press(ui, 'Show the earlier one this replaced')
-    expect((await words(await band($))).some((text: string) => / of 3$/.test(text))).toBe(true)
-  })
-
-  test('what a question replaced goes on to the one that repeats it word for word', async ($, on) => {
-    const { reply, judge } = engine(on)
-    judge.says = SAME
-    await reply($, RESTART[0]!)
-    await reply($, RESTART[1]!)
-    await reply($, `Morning.\n\n${RESTART[1]}`)
-    expect(await labels(await band($))).toContain('Show the earlier one this replaced')
+    expect(await words(ui)).toEqual(['Needs you', '1 of 2', 'Water the plants.'])
+    await press(ui, 'Next')
+    expect(await words(ui)).toEqual(['Needs you', '2 of 2', 'The shop shuts at six. Is it Braeburn or Russet?'])
   })
 
   test('the model is asked only when something earlier is open, and is given both', async ($, on) => {
@@ -190,7 +173,7 @@ describe('a question asked again in other words', () => {
   test('a question answered while the model was asked is not answered twice', async ($, on) => {
     const { reply, judge, submitted } = engine(on)
     await reply($, RESTART[0]!)
-    judge.says = SAME
+    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1}], "dealt": [1, 2]}'
     judge.before = async () => {
       judge.before = undefined
       await $.prompt.submit({ text: 'Not tonight', wait: false, origin: { kind: 'composer' } })
@@ -201,6 +184,32 @@ describe('a question asked again in other words', () => {
     expect(await labels(await band($))).toEqual(['Reopen', 'OK'])
   })
 
+  /** The same question again, in far fewer words. */
+  const SHORT = '**Needs you**\n\n- Restart the Claude app tonight?\n  1. Yes (recommended)\n  2. Not tonight'
+
+  test('one that asks two at once takes the place of both, though one of them was longer', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, RESTART[0]!)
+    await reply($, '**Needs you**\n- Restart it?\n  1. Yes\n  2. No')
+    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 1}, {"earlier": 2, "new": 1}]}'
+    await reply($, SHORT)
+    expect(await words(await band($))).toEqual(['Needs you', 'Restart the Claude app tonight?'])
+  })
+
+  test('a shorter one written after he answered another takes its place, and one from background work after that does not', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, `${RESTART[0]}\n- Water the plants.`)
+    const ui = await band($)
+    await press(ui, 'Next')
+    await press(ui, 'Done')
+    await press(ui, 'Send 1 of 2')
+    judge.says = SAME
+    await reply($, SHORT)
+    expect(await words(await band($))).toEqual(['Needs you', 'Restart the Claude app tonight?'])
+    await reply($, '**Needs you**\n- Restart it?\n  1. Yes\n  2. No')
+    expect(await words(await band($))).toEqual(['Needs you', 'Restart the Claude app tonight?'])
+  })
+
   test('an answer from the model is read strictly', () => {
     expect(repeatsIn('{"why": "Same {thing}.", "repeats": [{"earlier": 2, "new": 1}, {"earlier": 2, "new": 2}, {"earlier": 1, "new": 2}]}', 2, 2)).toEqual([{ earlier: 1, fresh: 0 }, { earlier: 0, fresh: 1 }])
     expect(repeatsIn(`\`\`\`json\n${SAME}\n\`\`\``, 1, 1)).toEqual([{ earlier: 0, fresh: 0 }])
@@ -209,175 +218,10 @@ describe('a question asked again in other words', () => {
   })
 })
 
-/** Two questions in one reply, of which the first asks RESTART again. */
-const EVENING = '**Needs you**\n- Restart the app this evening?\n  1. Yes (recommended)\n  2. No\n- Which pears?\n  1. Comice (recommended)\n  2. Conference'
+/** Two questions in one reply, of which the first asks TONIGHT again, and in more words. */
+const EVENING = '**Needs you**\n- Do you want me to restart the Claude app for you this evening?\n  1. Yes (recommended)\n  2. No\n- Which pears?\n  1. Comice (recommended)\n  2. Conference'
 const TONIGHT = '**Needs you**\n- Do you want to restart the app tonight?\n  1. Yes (recommended)\n  2. No'
 const FIGS = '**Needs you**\n- Which figs?\n  1. Black (recommended)\n  2. Green'
-
-describe('what a question replaced', () => {
-  const BACK = 'Show the earlier one this replaced'
-
-  test('shows on that question alone, and is settled with it', async ($, on) => {
-    const { reply, judge, submitted } = engine(on)
-    await reply($, TONIGHT)
-    judge.says = SAME
-    await reply($, EVENING)
-    const ui = await band($)
-    expect(await words(ui)).toContain('Restart the app this evening?')
-    expect(await labels(ui)).toContain(BACK)
-    await press(ui, 'Next')
-    expect(await words(ui)).toContain('Which pears?')
-    expect(await labels(ui)).not.toContain(BACK)
-    await press(ui, 'Back')
-    await press(ui, 'No')
-    await press(ui, 'Send 1 of 2')
-    expect(submitted[0]).toContain('Restart the app this evening?\nNo')
-    const left = await band($)
-    expect(await words(left)).toContain('Which pears?')
-    expect(await labels(left)).not.toContain(BACK)
-  })
-
-  test('is found by its old words when he answers it as it is asked again', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FIGS)
-    await reply($, TONIGHT)
-    judge.says = '{"repeats": [{"earlier": 2, "new": 1}]}'
-    await reply($, '**Needs you**\n- Restart the app this evening?\n  1. Yes\n  2. No')
-    await $.prompt.submit({ text: 'Do you want to restart the app tonight?\nafter ten', wait: false, origin: { kind: 'composer' } })
-    const ui = await band($)
-    expect(await words(ui)).toContain('Which figs?')
-    expect(await labels(ui)).not.toContain('Reopen')
-    expect(await labels(ui)).not.toContain('Next')
-  })
-
-  for (const second of ['- The docs change is green. Merge it?', 'The docs change is green.\n- Merge it?']) {
-    test(`does not go with another question that holds its old words: ${second}`, async ($, on) => {
-      const { reply, judge } = engine(on)
-      const yesNo = '\n  1. Yes (recommended)\n  2. No'
-      await reply($, `**Needs you**\nThe login fix is ready.\n- Merge it?${yesNo}`)
-      judge.says = SAME
-      await reply($, `**Needs you**\n- Merge the login fix into main?${yesNo}`)
-      judge.says = NONE
-      await reply($, `**Needs you**\n${second}${yesNo}`)
-      expect(await words(await band($))).toContain('1 of 2')
-      await $.prompt.submit({ text: `${second.split('- ')[1]}\nNot until Monday`, wait: false, origin: { kind: 'composer' } })
-      const ui = await band($)
-      expect(await words(ui)).toContain('Merge the login fix into main?')
-      expect(await labels(ui)).not.toContain('Next')
-    })
-  }
-
-  test('follows its question to another place, in other words and then word for word', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, TONIGHT)
-    judge.says = SAME
-    await reply($, EVENING)
-    // The pears stand first from here, so the restart is the second question of each.
-    const pears = '- Which pears?\n  1. Comice (recommended)\n  2. Conference'
-    judge.says = '{"why": "", "repeats": [{"earlier": 1, "new": 2}]}'
-    await reply($, `**Needs you**\n${pears}\n- Restart it before bed?\n  1. Yes\n  2. No`)
-    const shows = async () => {
-      const ui = await band($)
-      const seen: Record<string, string | undefined> = {}
-      for (let i = 0; i < 2; i++) {
-        seen[(await words(ui)).find((text: string) => text.endsWith('?')) ?? ''] = (await labels(ui)).find((label: string) => label.startsWith('Show the'))
-        await press(ui, 'Next')
-      }
-      return seen
-    }
-    const both = { 'Which pears?': undefined, 'Restart it before bed?': 'Show the 2 earlier ones this replaced' }
-    expect(await shows()).toEqual(both)
-    judge.says = NONE
-    await reply($, `**Needs you**\n- Restart it before bed?\n  1. Yes\n  2. No\n${pears}`)
-    expect(await shows()).toEqual(both)
-  })
-
-  test('does not come back once the same words have been answered elsewhere', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, TONIGHT)
-    judge.says = SAME
-    await reply($, EVENING)
-    judge.says = NONE
-    await reply($, TONIGHT)
-    const ui = await band($)
-    while (!(await words(ui)).includes('Do you want to restart the app tonight?')) await press(ui, 'Next')
-    await press(ui, 'No')
-    await press(ui, 'Send 1 of 3')
-    const left = await band($)
-    for (let i = 0; i < 2; i++) {
-      expect(await labels(left)).not.toContain(BACK)
-      await press(left, 'Next')
-    }
-  })
-
-  test('comes back without what had been answered beside it', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, EVENING)
-    const ui = await band($)
-    await press(ui, 'Next')
-    await press(ui, 'Comice')
-    await press(ui, 'Send 1 of 2')
-    judge.says = SAME
-    await reply($, TONIGHT)
-    await press(await band($), BACK)
-    const back = await band($)
-    expect((await words(back)).some((text: string) => / of 2$/.test(text))).toBe(true)
-    expect(await words(back)).not.toContain('Which pears?')
-    await press(back, 'Next')
-    expect(await words(back)).not.toContain('Which pears?')
-  })
-
-  test('comes back one question at a time, with nothing listed twice', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, TONIGHT)
-    await reply($, FIGS)
-    judge.says = '{"repeats": [{"earlier": 1, "new": 1}, {"earlier": 2, "new": 2}]}'
-    await reply($, EVENING)
-    await press(await band($), BACK)
-    const ui = await band($)
-    const seen: Record<string, boolean> = {}
-    for (let i = 0; i < 3; i++) {
-      seen[(await words(ui)).find((text: string) => text.endsWith('?')) ?? ''] = (await labels(ui)).includes(BACK)
-      await press(ui, 'Next')
-    }
-    expect(seen).toEqual({ 'Do you want to restart the app tonight?': false, 'Restart the app this evening?': false, 'Which pears?': true })
-  })
-
-  test('is not left on a question that is itself brought back', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, TONIGHT)
-    judge.says = SAME
-    await reply($, EVENING)
-    await reply($, '**Needs you**\n- Shall we restart the app before bed?\n  1. Yes\n  2. No')
-    const ui = await band($)
-    if (!(await labels(ui)).includes('Show the 2 earlier ones this replaced')) await press(ui, 'Next')
-    await press(ui, 'Show the 2 earlier ones this replaced')
-    const back = await band($)
-    expect((await words(back)).some((text: string) => / of 4$/.test(text))).toBe(true)
-    for (let i = 0; i < 4; i++) {
-      expect(await labels(back)).not.toContain(BACK)
-      await press(back, 'Next')
-    }
-  })
-
-  test('is kept only as far as there is room, so new questions still open', async ($, on) => {
-    const { reply, judge } = engine(on)
-    judge.says = SAME
-    for (let n = 1; n <= 130; n++) await reply($, `**Needs you**\n- ${'The build is slow. '.repeat(50)}Restart it now, for version ${n}?\n  1. Yes\n  2. No`)
-    const ui = await band($)
-    expect((await words(ui))[1]).toContain('for version 130?')
-    expect(await labels(ui)).toContain('Show the 9 earlier ones this replaced')
-  })
-
-  test('a reply that goes back to the first wording does not count itself', async ($, on) => {
-    const { reply, judge } = engine(on)
-    judge.says = SAME
-    await reply($, RESTART[0]!)
-    await reply($, RESTART[1]!)
-    await reply($, RESTART[0]!)
-    expect(await labels(await band($))).toContain(BACK)
-  })
-})
 
 describe('while the model decides', () => {
   /** What he does before the answer lands. */
@@ -385,18 +229,23 @@ describe('while the model decides', () => {
     const kit = engine(on)
     await kit.reply($, first)
     kit.judge.says = says
-    kit.judge.before = async () => {
-      kit.judge.before = undefined
-      await act(kit)
-    }
+    const acted = new Promise<void>((done, fail) => {
+      kit.judge.before = async () => {
+        kit.judge.before = undefined
+        await act(kit).then(done, fail)
+      }
+    })
     await kit.reply($, second)
+    await acted
+    // What the model says is acted on after that, and nothing in the test waits for it.
+    await new Promise(resolve => (globalThis as any).setTimeout(resolve, 30))
     return kit
   }
 
   test('a new question dismissed leaves the earlier one, whatever else its reply asks', async ($, on) => {
     await during($, on, TONIGHT, EVENING, async () => {
       const ui = await band($)
-      while (!(await words(ui)).includes('Restart the app this evening?')) await press(ui, 'Next')
+      while (!(await words(ui)).includes('Do you want me to restart the Claude app for you this evening?')) await press(ui, 'Next')
       await press(ui, 'Dismiss')
     })
     const ui = await band($)
@@ -423,8 +272,9 @@ describe('while the model decides', () => {
       await $.turn.complete({ answer: FIGS, durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
     })
     const ui = await band($)
-    expect(await words(ui)).toContain('1 of 2')
-    expect(await labels(ui)).toContain('Show the earlier one this replaced')
+    expect((await words(ui)).slice(0, 3)).toEqual(['Needs you', '1 of 2', expect.stringMatching(/^This is a good time/)])
+    await press(ui, 'Next')
+    expect(await words(ui)).toEqual(['Needs you', '2 of 2', 'Which figs?'])
   })
 
   test('the turn has ended already', async ($, on) => {
@@ -452,28 +302,69 @@ describe('while the model decides', () => {
   })
 })
 
+describe('what a typed message deals with', () => {
+  const type = ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+
+  test('two messages sent before the model has answered can both be taken back', async ($, on) => {
+    const { reply, judge, clock } = engine(on)
+    await reply($, FIGS)
+    await reply($, TONIGHT)
+    judge.once = '{"why": "", "dealt": [1]}'
+    judge.says = '{"why": "", "dealt": [2]}'
+    await type($, 'black')
+    await type($, 'not tonight')
+    await clock.advance(1)
+    await clock.settle()
+    const ui = await band($)
+    expect(await words(ui)).toEqual(['Your message closed 2 questions.'])
+    await press(ui, 'Reopen')
+    expect(await words(await band($))).toContain('1 of 2')
+  })
+
+  test('the model is not asked about a question whose answer goes with it', async ($, on) => {
+    const { reply, asked, clock } = engine(on)
+    await reply($, TWO)
+    const ui = await band($)
+    await press(ui, 'Next')
+    await press(ui, 'Done')
+    await type($, 'what do they cost?')
+    await clock.advance(1)
+    await clock.settle()
+    expect(asked).toHaveLength(1)
+    expect(asked[0].prompt).toContain('Which apples')
+    expect(asked[0].prompt).not.toContain('Water the plants.')
+  })
+
+  test('the first request can be the one in front of him, or none', () => {
+    expect(dealtPrompt(['One?', 'Two?'], 'yes', 0)).toContain('Request 1 was the one in front of them.')
+    expect(dealtPrompt(['One?', 'Two?'], 'yes', -1)).not.toContain('in front of them')
+  })
+})
+
 describe('something to do is not a decision', () => {
-  test('its steps are listed above the prompt, and Explain does not speak of deciding', async ($, on) => {
-    const { reply, submitted } = engine(on)
+  test('its steps are drawn with Done, and the question beside it with its choices', async ($, on) => {
+    const { reply } = engine(on)
     await reply($, MAILING)
     const ui = await band($)
-    expect((await words(ui)).filter((text: string) => /^\d\./.test(text))).toEqual([
-      '1. Click your name at the top right, then Settings > Email. Open and click tracking should be off.',
-      '2. Open the "Newsletter" form, then Settings > Incentive.',
+    expect((await words(ui)).join('\n').split('\n').filter((line: string) => /^\d\./.test(line))).toEqual([
+      '1. Click your name at the top right, then **Settings > Email**. Open and click tracking should be off.',
+      '2. Open the "Newsletter" form, then **Settings > Incentive**.',
       "3. Look down your subscribers for any address you don't recognise.",
     ])
-    await press(ui, 'Explain')
-    expect(submitted[0]).toMatch(/^Can you explain this more simply\? I'm not sure what I need to do, and I haven't done it yet\.\n\n\*\*Check three things in the mailing list\.\*\*/)
+    expect(await labels(ui)).toEqual(['Back', 'Next', 'Hide', 'Dismiss', 'Done'])
+    await press(ui, 'Next')
+    expect((await words(ui)).join('\n')).toContain('Which should it say?')
+    expect(await labels(ui)).toEqual(['Back', 'Next', 'Hide', 'Dismiss', '1', '2'])
   })
 
   test('steps under a line that asks something get Done, not a button each', async ($, on) => {
     const { reply, submitted } = engine(on)
     await reply($, CHECK)
     const ui = await band($)
-    expect(await labels(ui)).toEqual(['More', 'Hide', 'Done', 'Answer', 'Explain', 'Dismiss'])
-    expect((await words(ui)).filter((text: string) => /^\d\./.test(text))).toHaveLength(5)
+    expect(await labels(ui)).toEqual(['Hide', 'Dismiss', 'Done'])
+    expect((await words(ui)).join('\n').split('\n').filter((line: string) => /^\d\./.test(line))).toHaveLength(5)
     await press(ui, 'Done')
-    expect(submitted).toEqual(['**Check 1: do people have to confirm their address?**\nDone'])
+    expect(submitted).toEqual(['Check 1: do people have to confirm their address?\nDone'])
   })
 
   test('steps may start by opening something', async ($, on) => {
@@ -499,68 +390,14 @@ describe('something to do is not a decision', () => {
     test(`answers that sound like steps are still answers: ${question} ${choices[0]}`, async ($, on) => {
       const { reply } = engine(on)
       await reply($, `**Needs you**\n- ${question}\n${choices.map((choice, i) => `  ${i + 1}. ${choice}`).join('\n')}`)
+      expect(await labels(await band($))).toHaveLength(2 + choices.length)
       expect(await labels(await band($))).not.toContain('Done')
     })
   }
 
-  test('a question to answer in words is not something to decide either', async ($, on) => {
-    const { reply, submitted } = engine(on)
+  test('a question to answer in words has no button for it', async ($, on) => {
+    const { reply } = engine(on)
     await reply($, '**Needs you**\n- What is her email address?')
-    await press(await band($), 'Explain')
-    expect(submitted[0]).toBe("Can you explain this more simply before I answer it? This isn't my answer.\n\nWhat is her email address?")
-  })
-
-  test('a wrapped step is one line, a list with code waits for More, and More does not list it twice', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, '**Needs you**\n- Set up the Mac:\n  1. Click your name at\n     the top right.\n  2. Sign out.\n\n  Then tell me.')
-    const ui = await band($)
-    expect((await words(ui)).slice(2)).toEqual(['1. Click your name at the top right.', '2. Sign out.'])
-    await press(ui, 'More')
-    expect((await words(ui)).slice(1)).toEqual([])
-    await $.prompt.submit({ text: 'done', wait: false, origin: { kind: 'composer' } })
-    await reply($, '**Needs you**\n- Set it up:\n  1. Run this:\n     ```\n     make\n     ```\n  2. Stop.')
-    expect((await words(await band($))).slice(1)).toEqual(['Set it up:'])
-  })
-
-  test('a long list says how many lines are left, and nested lines wait for More', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `**Needs you**\n- Set up the Mac:\n${[1, 2, 3, 4, 5, 6, 7, 8].map(n => `  ${n}. Step ${n}\n     - detail`).join('\n')}`)
-    const all = await words(await band($))
-    expect(all.slice(2)).toEqual(['1. Step 1', '2. Step 2', '3. Step 3', '4. Step 4', '5. Step 5', '6. Step 6', 'and 2 more'])
-  })
-})
-
-describe('a question cut short', () => {
-  for (const columns of [60, 80, 120]) {
-    test(`keeps the question in sight at ${columns} columns`, async ($, on) => {
-      const { reply } = engine(on)
-      await reply($, '**Needs you**\n- The nightly build has been slow for a week because its cache fills up and nothing trims it between runs. Clearing it makes the next build slow, about forty minutes, and each one after it back to six. The other builds share the cache. Shall I clear it?')
-      const text = (await words(await band($, columns)))[1]
-      expect(text).toMatch(/^The nightly build has been slow .* … Shall I clear it\?$/)
-      expect(text.length <= (columns - 8) * 3).toBe(true)
-    })
-  }
-
-  test('still opens with what it is about', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, MAILING)
-    const ui = await band($)
-    await press(ui, 'Next')
-    expect(await words(ui)).toContain('Choose the words people see after signing up. The page says "You\'re on the list. Check your email and confirm your address to keep your place." … Which should it say?')
-  })
-
-  test('cuts a long first sentence between words, and never past the limit', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `**Needs you**\n- The build ${'is slow and '.repeat(30)}late. Shall I clear the cache?`)
-    const text = (await words(await band($)))[1]
-    expect(text).toMatch(/^The build is slow .*(is|slow|and) … Shall I clear the cache\?$/)
-    expect(text.length <= 240).toBe(true)
-  })
-
-  test('is the question alone when that leaves no room', async ($, on) => {
-    const { reply } = engine(on)
-    const asks = `Shall I ${'really '.repeat(40)}go?`
-    await reply($, `**Needs you**\n- It is late. ${asks}`)
-    expect((await words(await band($)))[1]).toBe(asks)
+    expect(await labels(await band($))).toEqual(['Hide', 'Dismiss'])
   })
 })

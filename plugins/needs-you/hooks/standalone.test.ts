@@ -118,6 +118,17 @@ describe('the box holds all of a question', () => {
     expect(await labels(ui)).toContain('Yes, the first')
   })
 
+  test('two questions whose background was not indented, and a plain one after them', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, `${LOOSE.replace('\n\nEverything else is done.', '')}\n\n- **The day?**\n\nEither suits.\n\nMonday?\n1. Yes, Monday (recommended)\n\n- Restart it.\n\nDone otherwise.`)
+    const ui = await band($)
+    expect(await words(ui)).toContain('1 of 3')
+    expect(await labels(ui)).toContain('Yes, the first')
+    await press(ui, 'Next')
+    expect(await drawn(await band($))).toContain('Either suits.')
+    expect(await labels(await band($))).toContain('Yes, Monday')
+  })
+
   test('one choice is enough when it is recommended', async ($, on) => {
     const { reply } = engine(on)
     await reply($, '**Needs you**\n- **The release.** It is ready. Shall I publish it?\n  1. Yes, publish it (recommended)')

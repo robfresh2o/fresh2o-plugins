@@ -301,8 +301,7 @@ async function settleDealt($: EngineInterface, message: string, waiting: Waiting
  * What Claude is told beside a message Rob types while something waits: the item he had in front of him,
  * so that "yes, but later" or "why?" has something to be about. Nothing while the box is folded.
  */
-function noteOf(asks: Asks): string | null {
-  const place = asks.isFolded ? undefined : showing(asks)
+function noteOf(place: Asks['at']): string | null {
   const item = place && readSection(place.section).items[place.item]
   if (item === undefined) return null
   return `When the user sent this, the needs-you box above the prompt was showing this, still waiting for them: "${askOf(item)}". The message may be about that or about something else. If it asks about it, answer, and leave it out of the Needs you section unless the question itself has to change.`
@@ -371,9 +370,11 @@ export const register: Register = on => {
     let inFront: Asks['at']
     await changeAsks($, asks => {
       sent = withMessage(asks, e.text)
-      note = noteOf(asks)
-      inFront = asks.isFolded ? undefined : showing(asks)
       waiting = asks.open.flatMap(waitingIn).filter(({ section, item }) => !sent.settles.some(one => one.section === section && one.items.includes(item)))
+      // One whose pick goes with the message is answered by it, and waits no more.
+      const front = asks.isFolded ? undefined : showing(asks)
+      inFront = waiting.some(one => one.section === front?.section && one.item === front.item) ? front : undefined
+      note = noteOf(inFront)
       if (asks.open.length + asks.closed.length === 0) return null
       return sent.settles.reduce<Asks>((now, { section, items }) => move(now, section, items, 'sending'), { ...asks, closed: [] })
     })
@@ -462,8 +463,10 @@ export const register: Register = on => {
           <Box flexDirection="column" rowGap="xs">
             {blocksOf([intro, text].filter(part => part !== '').join('\n\n')).map((block, i) => <Markdown key={`block-${i}`} text={block} />)}
           </Box>
-          {answers(shown.ask, item, shown.item)}
-          {footer()}
+          <Box flexDirection="column" rowGap="md">
+            {answers(shown.ask, item, shown.item)}
+            {footer()}
+          </Box>
         </Box>
       </Box>
     )
