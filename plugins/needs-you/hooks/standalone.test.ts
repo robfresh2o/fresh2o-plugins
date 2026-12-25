@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { dealtIn } from './repeats'
+import { blocksOf } from './section'
 
 const NONE = '{"why": "", "repeats": []}'
 const SAME = '{"why": "Both ask it.", "repeats": [{"earlier": 1, "new": 1}]}'
@@ -92,8 +93,9 @@ describe('the box holds all of a question', () => {
     await reply($, FULL)
     const ui = await band($)
     const text = await drawn(ui)
-    for (const part of ['**When should an injury close?**', '**both**', '2. It has not hurt in that time.', '| Anna | Closes in May |', 'Does that cover it?']) expect(text).toContain(part)
-    expect(text).toMatch(/^\*\*When should an injury close\?\*\*\n\nThe app/)
+    expect(await words(ui)).toContain('When should an injury close?')
+    for (const part of ['**both**', '2. It has not hurt in that time.', '| Anna | Closes in May |', 'Does that cover it?']) expect(text).toContain(part)
+    expect(text).toMatch(/^The app/)
     expect(await labels(ui)).toEqual(['Hide', 'Dismiss', 'Yes, build it', 'Close it on the first pain-free run'])
   })
 
@@ -251,4 +253,8 @@ describe('typing', () => {
 test('only places that were offered are taken from the model', () => {
   expect(dealtIn('{"why": "", "dealt": [2, 1, 2]}', 2)).toEqual([1, 0])
   for (const answer of ['{"dealt": [3]}', '{"dealt": [0]}', '{"dealt": ["1"]}', '{}', 'yes']) expect(dealtIn(answer, 2)).toEqual([])
+})
+
+test('Markdown is cut between its blocks, never inside code or a list', () => {
+  expect(blocksOf('One\ntwo\n\n1. A\n\n   more of A\n2. B\n\n```\nx\n\ny\n```\n\nEnd')).toEqual(['One\ntwo', '1. A\n\n   more of A\n2. B', '```\nx\n\ny\n```', 'End'])
 })

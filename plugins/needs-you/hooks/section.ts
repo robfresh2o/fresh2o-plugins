@@ -368,9 +368,42 @@ export function askOf(item: Item): string {
   return /[?!…]$/.test(title) ? `${title} ${asking}` : `${title}. ${asking}`
 }
 
-/** What the box draws of an item above its buttons: all of it, with the choices listed when their buttons carry numbers. */
-export function wholly(item: Item): string {
+/**
+ * What the box draws of an item above its buttons: all of it, with the choices listed when their buttons
+ * carry numbers. `heading` is a title on a line of its own, which has a place of its own in the box.
+ */
+export function drawnOf(item: Item): { heading: string; text: string } {
   const isListed = isNumbered(item) || item.choices.some(choice => /\]\([^)]*\)/.test(choice.answer))
   const choices = isListed ? item.choices.map(choice => `${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`).join('\n') : ''
-  return [item.body, choices, item.note].filter(part => part !== '').join('\n\n')
+  const [first = '', ...rest] = item.body.split(/\n[ \t]*\n/)
+  const heading = /^(\*\*|__)([^\n]+)\1$/.exec(first.trim())?.[2] ?? ''
+  const isHeading = heading !== '' && !heading.includes('**') && !/\]\(/.test(heading)
+  const body = isHeading ? rest.join('\n\n').trim() : item.body
+  return { heading: isHeading ? plainly(heading) : '', text: [body, choices, item.note].filter(part => part !== '').join('\n\n') }
+}
+
+/**
+ * Markdown cut into its paragraphs, lists and blocks, so that the box sets the space between them. The app
+ * leaves about a line after a list, and the box has room for few. Code stays whole, and so does what is
+ * indented under a list.
+ */
+export function blocksOf(text: string): string[] {
+  const blocks: string[] = []
+  let fence: string | undefined
+  let isNew = true
+  for (const line of text.split('\n')) {
+    const isBlank = fence === undefined && line.trim() === ''
+    if (isBlank) {
+      isNew = true
+      continue
+    }
+    const last = blocks.length - 1
+    if (isNew && (last < 0 || !/^\s/.test(line))) blocks.push(line)
+    else blocks[last] = `${blocks[last]}${isNew ? '\n\n' : '\n'}${line}`
+    isNew = false
+    const marks = fenceOf(line)
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
+  }
+  return blocks
 }

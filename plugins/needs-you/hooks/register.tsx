@@ -27,7 +27,7 @@ import type { Ask, Asks } from '../types'
 import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeItems, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, recommendedIn, reopened, turnTo, waitingIn, withAsk, withMessage, withRepeats } from './asks'
 import type { Answer, Waiting } from './asks'
 import { DEALT, DEALT_JUDGE, JUDGE, JUDGE_MODEL, REPEATS, dealtIn, dealtPrompt, judgePrompt, repeatsIn } from './repeats'
-import { CLOSER, askOf, isNumbered, readSection, split, titleOf, wholly, withoutCloser } from './section'
+import { CLOSER, askOf, blocksOf, drawnOf, isNumbered, readSection, split, titleOf, withoutCloser } from './section'
 import type { Item } from './section'
 
 const ref = { plugin: 'needs-you', key: 'asks' } as const
@@ -56,7 +56,7 @@ Write one bullet for each thing, with everything under it indented by two spaces
   1. An answer (recommended)
   2. A different answer
 
-- Aim for 60 to 120 words before the choices. The box has room for about ten lines.
+- Aim for 40 to 90 words before the choices, in at most four short paragraphs or lists. The box shows about eight lines, and the user has to scroll for the rest.
 - Never point outside it: no "above", "below", "my last message" or "as discussed". Explain or leave out any name or number the user may not remember.
 - Each choice is an answer you can act on with no further word from the user. The box always has a field for typing something else, so never write a choice such as "Something else", "Not quite" or "Change it, and I'll tell you how". One choice is fine.
 - For something the user must do, give the steps and any command in full, under a line that doesn't end in "?".
@@ -449,21 +449,27 @@ export const register: Register = on => {
     }
     const { answers, footer } = controls($, e, open, ask => `${keyOf(ask.section)}-`, onward)
     const { intro } = readSection(section)
+    const { heading, text } = drawnOf(item)
     const { Markdown } = $.ui.resolve(e)
     const drop = () => dismiss($, now => turnTo(move(now, section, [shown.item], 'done'), onward()))
     return (
       <Box flexDirection="row" columnGap={2}>
         <Box flexShrink={0} alignItems="flex-start">{figure($, e, true)}</Box>
         <Box flexDirection="column" flexGrow={1} flexShrink={1} rowGap="sm">
-          <Box flexDirection="row" columnGap={1} alignItems="center">
-            <Text color={BODY} bold>Needs you</Text>
-            {places.length > 1 ? <Text dimColor>{`${index + 1} of ${places.length}`}</Text> : null}
-            {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turnBy(-1)} /> : null}
-            {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turnBy(1)} /> : null}
-            <Button key="fold" label="Hide" plain onPress={fold} />
-            <Button key={`${keyOf(section)}-dismiss-${shown.item}`} label="Dismiss" plain onPress={drop} />
+          <Box flexDirection="row" columnGap={1} alignItems="flex-start">
+            <Box flexShrink={0}><Text color={BODY} bold>Needs you</Text></Box>
+            {places.length > 1 ? <Box flexShrink={0}><Text dimColor>{`${index + 1} of ${places.length}`}</Text></Box> : null}
+            <Box flexGrow={1} flexShrink={1}>{heading ? <Text bold>{heading}</Text> : null}</Box>
+            <Box flexDirection="row" flexShrink={0} columnGap={1}>
+              {places.length > 1 ? <Button key="back" label="Back" plain onPress={() => turnBy(-1)} /> : null}
+              {places.length > 1 ? <Button key="next" label="Next" plain onPress={() => turnBy(1)} /> : null}
+              <Button key="fold" label="Hide" plain onPress={fold} />
+              <Button key={`${keyOf(section)}-dismiss-${shown.item}`} label="Dismiss" plain onPress={drop} />
+            </Box>
           </Box>
-          <Markdown text={[intro, wholly(item)].filter(part => part !== '').join('\n\n')} />
+          <Box flexDirection="column" rowGap="xs">
+            {blocksOf([intro, text].filter(part => part !== '').join('\n\n')).map((block, i) => <Markdown key={`block-${i}`} text={block} />)}
+          </Box>
           {answers(shown.ask, item, shown.item)}
           {footer()}
         </Box>
@@ -553,27 +559,26 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     const keys = keysOf(ask)
     const isWaiting = ask.explaining.includes(place)
     return (
-      <Box flexDirection="column" rowGap="md">
-        {item.choices.length > 0 || item.kind === 'action' ? (
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md">
-            {item.choices.map((choice, c) => {
-              const face = numbered ? choice.number : choice.label
-              return (
-                <Button
-                  key={`${keys}choice-${place}-${c}`}
-                  label={held === c ? `✓ ${face}` : face}
-                  variant={choice.isRecommended ? 'primary' : 'secondary'}
-                  onPress={() => press(ask, place, c)}
-                />
-              )
-            })}
-            {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
-          </Box>
-        ) : null}
+      // The field shares the row with the buttons where there is room, and takes a row of its own where not.
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="flex-start">
+        {item.choices.map((choice, c) => {
+          const face = numbered ? choice.number : choice.label
+          return (
+            <Button
+              key={`${keys}choice-${place}-${c}`}
+              label={held === c ? `✓ ${face}` : face}
+              variant={choice.isRecommended ? 'primary' : 'secondary'}
+              onPress={() => press(ask, place, c)}
+            />
+          )
+        })}
+        {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
         {isWaiting ? (
           <Text dimColor>Sent. Claude's reply comes in the chat, and this stays until it is settled.</Text>
         ) : (
-          <Input key={`${keys}reply-${place}`} placeholder={PLACEHOLDER[item.kind]} submitLabel="send" onSubmit={typed => void reply($, ask.section, place, typed)} />
+          <Box flexDirection="column" flexGrow={1} minWidth={FIELD_COLUMNS}>
+            <Input key={`${keys}reply-${place}`} rows={2} placeholder={PLACEHOLDER[item.kind]} submitLabel="Send" onSubmit={typed => void reply($, ask.section, place, typed)} />
+          </Box>
         )}
       </Box>
     )
@@ -599,6 +604,12 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
 
   return { answers, footer }
 }
+
+/**
+ * The least width of the field. It has two rows because the desktop app draws a field of one row about
+ * twenty characters wide whatever room it has, and stretches a taller one (app of December 2026).
+ */
+const FIELD_COLUMNS = 40
 
 /** What the field under an item says it is for. */
 const PLACEHOLDER: Record<Item['kind'], string> = {
@@ -667,9 +678,10 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
   }
 
   function row(item: Item, buttons: ReturnType<ReturnType<typeof controls>['answers']>) {
+    const { heading, text } = drawnOf(item)
     return (
       <Box flexDirection="column" rowGap="xs">
-        <Markdown text={wholly(item)} />
+        <Markdown text={[heading && `**${heading}**`, text].filter(part => part !== '').join('\n\n')} />
         {buttons}
       </Box>
     )
