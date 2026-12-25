@@ -137,21 +137,56 @@ describe('the box holds all of a question', () => {
 })
 
 describe('the chat keeps a line', () => {
-  test('with the title while it is open, and after', async ($, on) => {
+  const REPLY = `${FULL}\n\n# Notes`
+
+  test('with the title while it is open, and all of it once he has answered', async ($, on) => {
     const { reply } = engine(on)
-    await reply($, `${FULL}\n\n# Notes`)
-    const open = await chat($, `${FULL}\n\n# Notes`)
+    await reply($, REPLY)
+    const open = await chat($, REPLY)
     expect(await words(open)).toContain('When should an injury close?')
     expect(await drawn(open)).toBe('# Notes')
     await press(await band($), 'Yes, build it')
-    const after = await chat($, `${FULL}\n\n# Notes`)
-    expect(await drawn(after)).toBe('# Notes')
-    await press(after, 'Show')
-    const shown = await chat($, `${FULL}\n\n# Notes`)
-    expect(await drawn(shown)).toContain('| Anna | Closes in May |')
-    expect(await labels(shown)).toEqual(['Hide', 'Reopen'])
-    await press(shown, 'Hide')
-    expect(await drawn(await chat($, `${FULL}\n\n# Notes`))).toBe('# Notes')
+    const after = await chat($, REPLY)
+    expect(await drawn(after)).toContain('| Anna | Closes in May |')
+    expect(await labels(after)).toEqual(['Hide', 'Reopen'])
+    await press(after, 'Hide')
+    expect(await drawn(await chat($, REPLY))).toBe('# Notes')
+    await press(await chat($, REPLY), 'Show')
+    expect(await drawn(await chat($, REPLY))).toContain('| Anna |')
+  })
+
+  test('all of it when he answers by typing', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, REPLY)
+    judge.says = '{"why": "", "dealt": [1]}'
+    await rob($, 'yes, build it')
+    await reply($, 'Building.')
+    expect(await drawn(await chat($, REPLY))).toContain('| Anna |')
+  })
+
+  test('and stays a line when it is dismissed, or asked again since', async ($, on) => {
+    const { reply, judge } = engine(on)
+    await reply($, THIN)
+    judge.says = SAME
+    await reply($, FULL)
+    expect(await drawn(await chat($, THIN))).toBe('')
+    await press(await band($), 'Dismiss')
+    expect(await drawn(await chat($, FULL))).toBe('')
+  })
+
+  test('a press ends at once while a turn is under way, and the chat says the answer is waiting', async ($, on) => {
+    const { reply, hold, submitted } = engine(on)
+    await reply($, REPLY)
+    let letIn = () => {}
+    hold.until = new Promise<void>(done => (letIn = done))
+    await press(await band($), 'Yes, build it')
+    expect(submitted).toEqual([])
+    const waiting = await chat($, REPLY)
+    expect(await drawn(waiting)).toContain('| Anna |')
+    expect(await words(waiting)).toContain('Your answer goes in as soon as Claude has finished this turn.')
+    letIn()
+    for (let i = 0; i < 50 && submitted.length === 0; i++) await Promise.resolve()
+    expect(submitted).toHaveLength(1)
   })
 
   test('an answer sends the title and the question, not the background', async ($, on) => {

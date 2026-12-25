@@ -76,7 +76,7 @@ const pressAbove = async (ui: any, label: string) => ui.press({ key: (await ui.f
 /** Opens up the line a settled ask leaves in the chat, and reopens it from there. */
 const reopenIn = async ($: any, reply: string, surface = 'mobile') => {
   const ui = await message($, reply, surface)
-  await ui.press({ key: 'show' })
+  if ((await ui.find({ key: 'show' })) !== undefined) await ui.press({ key: 'show' })
   await ui.press({ key: 'reopen' })
 }
 const isOpen = async ($: any, reply: string) => (await (await message($, reply)).find({ type: 'Svg' }))?.props.alt === 'Claude hopping'
@@ -1269,7 +1269,6 @@ describe('while an answer waits to go in', () => {
     const ui = await message($, APPLES)
     const sent = ui.press({ key: 'choice-0-1' })
     await waiting(2)
-    await ui.press({ key: 'show' })
     expect(await labels(ui)).toEqual(['Hide'])
     held[0]?.let()
     model.dealt = [1]

@@ -58,7 +58,7 @@ function mount($: any, surface: (typeof SURFACES)[number] | 'mobile', text: stri
 /** A reply whose ask is settled, with the line that stands in for it opened up. */
 async function opened($: any, surface: (typeof SURFACES)[number] | 'mobile', text: string) {
   const ui = await mount($, surface, text)
-  await ui.press({ key: 'show' })
+  if ((await ui.find({ key: 'show' })) !== undefined) await ui.press({ key: 'show' })
   return ui
 }
 
@@ -87,8 +87,6 @@ describe('needs-you', () => {
     expect(hopping?.props.alt).toBe('Claude hopping')
 
     await say($, 'done')
-    expect(await ui.find({ type: 'Svg' })).toBe(undefined)
-    await ui.press({ key: 'show' })
     const settled = await ui.find({ type: 'Svg' })
     expect(String(settled?.props.source)).not.toContain('animateTransform')
     expect(settled?.props.alt).toBe('Claude')
@@ -317,7 +315,6 @@ describe('needs-you', () => {
     expect(submitted.map(p => p.text)).toEqual(['How should I fix the missed marker?\nBoth'])
     expect(submitted[0]?.origin).toEqual({ kind: 'plugin', name: 'needs-you', asUser: true })
     expect(await choices(ui)).toEqual([])
-    await ui.press({ key: 'show' })
     expect((await ui.find({ type: 'Svg' }))?.props.alt).toBe('Claude')
   })
 

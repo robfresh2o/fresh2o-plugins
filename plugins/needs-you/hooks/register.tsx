@@ -233,13 +233,19 @@ async function send($: EngineInterface, sections: string[], choose: (ask: Ask) =
     return sent.reduce((now, { section, answers }) => {
       const picks = Object.fromEntries(answers.map(({ item, choice }) => [String(item), choice]))
       const picked = { ...now, open: now.open.map(ask => (ask.section === section ? { ...ask, picks: { ...ask.picks, ...picks } } : ask)) }
-      return move(picked, section, answers.map(({ item }) => item), 'sending')
+      return withShown(move(picked, section, answers.map(({ item }) => item), 'sending'), section, true)
     }, asks)
   })
   if (!isTaken) return
   const rest = left > 0 ? `\n\n(I haven't answered the other ${left === 1 ? 'question' : `${left} questions`} yet.)` : ''
-  const isIn = await submit($, sent.map(({ section, answers }) => answersFor(section, answers)).join('\n\n') + rest)
-  await changeAsks($, asks => sent.reduce((now, { section, answers }) => move(now, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'), asks))
+  const deliver = async () => {
+    const isIn = await submit($, sent.map(({ section, answers }) => answersFor(section, answers)).join('\n\n') + rest)
+    await changeAsks($, asks => sent.reduce((now, { section, answers }) => move(now, section, answers.map(({ item }) => item), isIn ? 'done' : 'open'), asks))
+  }
+  // The press ends here. A prompt waits for the turn under way, which can be many minutes, and the engine
+  // gives a press ten seconds before it calls the plugin failed (2.1.358).
+  // Unloaded meanwhile, there is nothing to write to, and what was on its way is open again on the next load.
+  deliver().catch(() => {})
 }
 
 /** Dismisses, and takes the mark off when nothing is left to wait for. */
@@ -290,7 +296,11 @@ async function settleDealt($: EngineInterface, message: string, waiting: Waiting
     if (!answer.isAnswered) return
     const dealt = dealtIn(answer.text, waiting.length).flatMap(place => waiting[place] ?? [])
     if (dealt.length === 0) return
-    await changeAsks($, now => closeItems(now, [...new Set(dealt.map(({ section }) => section))].map(section => ({ section, items: dealt.filter(one => one.section === section).map(({ item }) => item) }))))
+    const sections = [...new Set(dealt.map(({ section }) => section))]
+    await changeAsks($, now => {
+      const closed = closeItems(now, sections.map(section => ({ section, items: dealt.filter(one => one.section === section).map(({ item }) => item) })))
+      return sections.reduce((asks, section) => withShown(asks, section, true), closed)
+    })
     dot.isOwed = await clearDot($)
   } catch {
     // The person's settings don't allow the model.
@@ -376,7 +386,7 @@ export const register: Register = on => {
       inFront = waiting.some(one => one.section === front?.section && one.item === front.item) ? front : undefined
       note = noteOf(inFront)
       if (asks.open.length + asks.closed.length === 0) return null
-      return sent.settles.reduce<Asks>((now, { section, items }) => move(now, section, items, 'sending'), { ...asks, closed: [] })
+      return sent.settles.reduce<Asks>((now, { section, items }) => withShown(move(now, section, items, 'sending'), section, true), { ...asks, closed: [] })
     })
     const settle = (to: 'done' | 'open') =>
       changeAsks($, asks => (sent.settles.length === 0 ? null : sent.settles.reduce((now, { section, items }) => move(now, section, items, to), asks)))
@@ -480,8 +490,9 @@ export const register: Register = on => {
     }
     const asks = await readAsks($)
     const { Box, Text, Markdown, Button } = $.ui.resolve(e)
-    // The box above the prompt has all of it, so here a line with its title stands in, while it is open and
-    // after. A phone may keep those rows out of sight, and VS Code is untried, so there an open one is
+    // The box above the prompt has all of it, so here a line with its title stands in while it is open. Once Rob
+    // has answered, the whole of it is here, as the record of what his answer was to. One he dismissed, or
+    // that was asked again since, stays a line, or the chat fills with copies. A phone may keep those rows out of sight, and VS Code is untried, so there an open one is
     // drawn in the reply.
     const { section } = found
     const ask = live(asks.open).find(ask => ask.section === section)
@@ -506,8 +517,8 @@ export const register: Register = on => {
   })
 }
 
-/** The most sections kept opened up in the chat. */
-const MOST_SHOWN = 20
+/** The most sections kept opened up in the chat. The oldest fold to a line again. */
+const MOST_SHOWN = 200
 
 /** The asks with a section's line in the chat opened up, or closed again. */
 function withShown(asks: Asks, section: string, isShown: boolean): Asks {
@@ -622,6 +633,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
     return (
       <Box flexDirection="column">
         <Markdown text={section} />
+        {isHeld ? <Text dimColor>Your answer goes in as soon as Claude has finished this turn.</Text> : null}
         <Box flexDirection="row" columnGap={1}>
           <Button key="hide" label="Hide" plain onPress={() => changeAsks($, now => withShown(now, section, false))} />
           {isHeld ? null : <Button key="reopen" label="Reopen" plain onPress={reopen} />}

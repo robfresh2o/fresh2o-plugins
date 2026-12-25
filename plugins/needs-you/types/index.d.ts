@@ -20,7 +20,7 @@ export type Asks = {
    * The question he has turned to above the prompt. Without one, the first with no pick shows.
    */
   at?: { section: string; item: number }
-  /** The sections, by a short key, whose line in the chat he has opened up. */
+  /** The sections, by a short key, that the chat shows whole once settled: those he has answered, or opened up. */
   shown?: string[]
 }
 
