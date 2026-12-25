@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 
 const REPLY = [
   '**Needs you**',
@@ -12,10 +12,12 @@ const SURFACES = ['terminal', 'desktop'] as const
 
 /**
  * Stands in for the engine beneath the plugin: a turn ends on whatever `last.text` holds, a
- * prompt passes through, and a reply the plugin leaves alone is drawn as plain text. The kit
+ * prompt passes through, and a reply the plugin leaves alone is drawn as plain text. The model
+ * names the requests in `dealt`, by number, as the ones a typed message deals with. The kit
  * wants these registered before the test first calls `$`.
  */
-function engine(on: any) {
+function engine(on: any, dealt: number[] = []) {
+  const clock = mock.clock(on)
   const last = { text: '' }
   const submitted: Array<{ text: string; origin: unknown }> = []
   on('turn.complete', () => ({ text: last.text }))
@@ -23,9 +25,19 @@ function engine(on: any) {
     submitted.push({ text: e.text, origin: e.origin })
     return e
   })
+  on('model.complete', () => {
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+    return { value: { isAnswered: true, text: JSON.stringify({ why: '', dealt }), usage } }
+  })
   on('ui.render', ($: any, e: any) => $.ui.resolve(e).Text({ children: 'drawn by the engine' }))
   return {
     submitted,
+    /** Rob types a message, and the model says what it deals with. */
+    say: async ($: any, text: string) => {
+      await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+      await clock.advance(1)
+      await clock.settle?.()
+    },
     finishTurn: async ($: any, text: string, agentId?: string) => {
       last.text = text
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer', agentId })
@@ -43,44 +55,51 @@ function mount($: any, surface: (typeof SURFACES)[number] | 'mobile', text: stri
   })
 }
 
-/** The buttons that answer a decision, without Explain and the rest. */
+/** A reply whose ask is settled, with the line that stands in for it opened up. */
+async function opened($: any, surface: (typeof SURFACES)[number] | 'mobile', text: string) {
+  const ui = await mount($, surface, text)
+  if ((await ui.find({ key: 'show' })) !== undefined) await ui.press({ key: 'show' })
+  return ui
+}
+
+/** The buttons that answer a decision, without Dismiss and the rest. */
 async function choices(ui: any): Promise<any[]> {
   return (await ui.findAll({ type: 'Button' })).filter((b: any) => String(b.key ?? b.props.key).includes('choice-'))
 }
 
 describe('needs-you', () => {
   for (const surface of SURFACES) {
-    test(`boxes the Needs you section and keeps the rest as text (${surface})`, async ($, on) => {
+    test(`opens up the Needs you section in a box and keeps the rest as text (${surface})`, async ($, on) => {
       engine(on)
-      const ui = await mount($, surface, REPLY)
+      const ui = await opened($, surface, REPLY)
       expect((await ui.find({ type: 'Text', text: 'Needs you' })) !== undefined).toBe(true)
       expect((await ui.find({ type: 'Markdown', text: 'Pick A or B.' }))?.text).toBe('- Approve the wording.\n- Pick A or B.')
       expect((await ui.find({ type: 'Markdown', text: 'The rest' }))?.text).toBe('The rest of the report, which is not an ask.')
     })
   }
 
-  test('the latest reply with a section hops, and settles once Rob sends a prompt', async ($, on) => {
-    const { finishTurn } = engine(on)
+  test('the latest reply with a section hops, and settles once Rob has answered it', async ($, on) => {
+    const { finishTurn, say } = engine(on, [1, 2])
     await finishTurn($, REPLY)
     const ui = await mount($, 'mobile', REPLY)
     const hopping = await ui.find({ type: 'Svg' })
     expect(String(hopping?.props.source)).toContain('animateTransform')
     expect(hopping?.props.alt).toBe('Claude hopping')
 
-    await $.prompt.submit({ text: 'done', wait: false, origin: { kind: 'composer' } })
+    await say($, 'done')
     const settled = await ui.find({ type: 'Svg' })
     expect(String(settled?.props.source)).not.toContain('animateTransform')
     expect(settled?.props.alt).toBe('Claude')
   })
 
-  test('only the latest reply with a section hops', async ($, on) => {
-    const { finishTurn } = engine(on)
+  test('only the reply still open hops', async ($, on) => {
+    const { finishTurn, say } = engine(on, [1])
     const first = '**Needs you**\nApprove A.'
     const second = '**Needs you**\nApprove B.'
     await finishTurn($, first)
-    await $.prompt.submit({ text: 'done', wait: false, origin: { kind: 'composer' } })
+    await say($, 'done')
     await finishTurn($, second)
-    expect((await (await mount($, 'mobile', first)).find({ type: 'Svg' }))?.props.alt).toBe('Claude')
+    expect((await (await opened($, 'mobile', first)).find({ type: 'Svg' }))?.props.alt).toBe('Claude')
     expect((await (await mount($, 'mobile', second)).find({ type: 'Svg' }))?.props.alt).toBe('Claude hopping')
   })
 
@@ -95,30 +114,21 @@ describe('needs-you', () => {
     })
   }
 
-  test('a turn Rob started that ends without a section leaves everything still', async ($, on) => {
-    const { finishTurn } = engine(on)
-    await finishTurn($, REPLY)
-    await $.prompt.submit({ text: 'Thanks', wait: false, origin: { kind: 'composer' } })
-    await finishTurn($, 'All done.')
-    const ui = await mount($, 'mobile', REPLY)
-    expect((await ui.find({ type: 'Svg' }))?.props.alt).toBe('Claude')
-  })
-
   test('finds the marker after a closed code block', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', 'Ran:\n\n```\nnpm test\n```\n\n**Needs you**\n- Approve the merge.')
+    const ui = await opened($, 'mobile', 'Ran:\n\n```\nnpm test\n```\n\n**Needs you**\n- Approve the merge.')
     expect(await boxed(ui)).toEqual(['- Approve the merge.'])
   })
 
   test('a # comment inside a fenced block does not end the section', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\n```bash\n# update the marketplace\nclaude plugin marketplace update claude-mods\n```')
+    const ui = await opened($, 'mobile', '**Needs you**\n```bash\n# update the marketplace\nclaude plugin marketplace update claude-mods\n```')
     expect(await boxed(ui)).toEqual(['```bash\n# update the marketplace\nclaude plugin marketplace update claude-mods\n```'])
   })
 
   test('the terminal draws a glyph, since it has no Svg', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'terminal', REPLY)
+    const ui = await opened($, 'terminal', REPLY)
     expect(await ui.findAll({ type: 'Svg' })).toEqual([])
   })
 
@@ -146,7 +156,7 @@ describe('needs-you', () => {
   for (const marker of ['**Needs you:**', '**Needs you**:', '## Needs you', '**needs you**', '__Needs you__', '**Needs you**  ', '###### Needs you']) {
     test(`accepts the marker written as ${marker}`, async ($, on) => {
       engine(on)
-      const ui = await mount($, 'mobile', `${marker}\nRelink the plugin.`)
+      const ui = await opened($, 'mobile', `${marker}\nRelink the plugin.`)
       expect((await ui.find({ type: 'Markdown', text: 'Relink' }))?.text).toBe('Relink the plugin.')
     })
   }
@@ -182,7 +192,7 @@ describe('needs-you', () => {
       '',
       'Everything else is merged.',
     ].join('\n')
-    const ui = await mount($, 'mobile', reply)
+    const ui = await opened($, 'mobile', reply)
     expect(await parts(ui)).toEqual([
       'Done with the build.',
       '1. Approve the wording.\n   - It changes the README.\n\n2. Pick A or B.',
@@ -192,23 +202,23 @@ describe('needs-you', () => {
 
   test('a heading ends the section', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\nRelink the plugin.\n## What changed\nThe rule.')
+    const ui = await opened($, 'mobile', '**Needs you**\nRelink the plugin.\n## What changed\nThe rule.')
     expect(await parts(ui)).toEqual(['Relink the plugin.', '## What changed\nThe rule.'])
   })
 
   test('quoted and indented paragraphs continue the section, and a rule ends it', async ($, on) => {
     engine(on)
-    const quoted = await mount($, 'mobile', '**Needs you**\nApprove this:\n\n> The new wording.\n\nDone.')
+    const quoted = await opened($, 'mobile', '**Needs you**\nApprove this:\n\n> The new wording.\n\nDone.')
     expect(await boxed(quoted)).toEqual(['Approve this:\n\n> The new wording.'])
-    const indented = await mount($, 'mobile', '**Needs you**\nRun this:\n\n    claude plugin update needs-you@claude-mods\n\nDone.')
+    const indented = await opened($, 'mobile', '**Needs you**\nRun this:\n\n    claude plugin update needs-you@claude-mods\n\nDone.')
     expect(await boxed(indented)).toEqual(['Run this:\n\n    claude plugin update needs-you@claude-mods'])
-    const ruled = await mount($, 'mobile', '**Needs you**\nApprove.\n---\nRest.')
+    const ruled = await opened($, 'mobile', '**Needs you**\nApprove.\n---\nRest.')
     expect(await parts(ruled)).toEqual(['Approve.', '---\nRest.'])
   })
 
   test('a bullet list after a lead-in line continues the section', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\nTwo things:\n\n- Approve A.\n- Pick B.\n\nThe rest.')
+    const ui = await opened($, 'mobile', '**Needs you**\nTwo things:\n\n- Approve A.\n- Pick B.\n\nThe rest.')
     expect(await parts(ui)).toEqual(['Two things:\n\n- Approve A.\n- Pick B.', 'The rest.'])
   })
 
@@ -220,7 +230,7 @@ describe('needs-you', () => {
   ]) {
     test(`${what} after a lead-in line continue the section`, async ($, on) => {
       engine(on)
-      const ui = await mount($, 'mobile', `**Needs you**\nTwo things:\n\n${list}\n\nThe rest.`)
+      const ui = await opened($, 'mobile', `**Needs you**\nTwo things:\n\n${list}\n\nThe rest.`)
       expect(await parts(ui)).toEqual([`Two things:\n\n${list}`, 'The rest.'])
     })
   }
@@ -228,7 +238,7 @@ describe('needs-you', () => {
   for (const rule of ['***', '___']) {
     test(`a ${rule} rule ends the section`, async ($, on) => {
       engine(on)
-      const ui = await mount($, 'mobile', `**Needs you**\nApprove.\n${rule}\nRest.`)
+      const ui = await opened($, 'mobile', `**Needs you**\nApprove.\n${rule}\nRest.`)
       expect(await parts(ui)).toEqual(['Approve.', `${rule}\nRest.`])
     })
   }
@@ -242,7 +252,7 @@ describe('needs-you', () => {
   ] as const) {
     test(`an ask on the marker's own line opens the section: ${what}`, async ($, on) => {
       engine(on)
-      const ui = await mount($, 'mobile', reply)
+      const ui = await opened($, 'mobile', reply)
       expect(await boxed(ui)).toEqual(["say yes to the wording below and I'll apply it."])
       expect(await parts(ui)).toEqual(["say yes to the wording below and I'll apply it.", 'I agree it needs changing.'])
     })
@@ -250,7 +260,7 @@ describe('needs-you', () => {
 
   test("an inline ask carries on into a list under it", async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', 'Intro.\n\n**Needs you:** two things.\n- Approve A.\n- Pick B.\n\nThe rest.')
+    const ui = await opened($, 'mobile', 'Intro.\n\n**Needs you:** two things.\n- Approve A.\n- Pick B.\n\nThe rest.')
     expect(await parts(ui)).toEqual(['Intro.', 'two things.\n- Approve A.\n- Pick B.', 'The rest.'])
   })
 
@@ -271,7 +281,7 @@ describe('needs-you', () => {
 
   test('the creature sits at the top of the box, beside the label', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', REPLY)
+    const ui = await opened($, 'mobile', REPLY)
     const holder = (await ui.findAll({ type: 'Box' })).find((b: any) => (b.children ?? []).some((c: any) => c?.type === 'Svg'))
     expect(holder?.props.alignItems).toBe('flex-start')
   })
@@ -293,7 +303,7 @@ describe('needs-you', () => {
     const buttons = await choices(ui)
     expect(buttons.map((b: any) => b.props.label)).toEqual(['Accept the inline form too', 'Tighten the CLAUDE.md wording', 'Both'])
     expect(buttons.map((b: any) => b.props.variant)).toEqual(['primary', 'secondary', 'secondary'])
-    expect(await boxed(ui)).toEqual(['- How should I fix the missed marker?'])
+    expect(await boxed(ui)).toEqual(['How should I fix the missed marker?'])
     expect(await parts(ui)).toContain('Your session did load the mod.')
   })
 
@@ -322,7 +332,7 @@ describe('needs-you', () => {
     '  ```',
   ].join('\n')
 
-  test('several decisions collect picks, then send them together', async ($, on) => {
+  test('several decisions collect picks, and the last of them sends them together', async ($, on) => {
     const { finishTurn, submitted } = engine(on)
     await finishTurn($, TWO)
     const ui = await mount($, 'mobile', TWO)
@@ -332,17 +342,15 @@ describe('needs-you', () => {
     expect((await ui.find({ type: 'Button', key: 'choice-0-1' }))?.props.label).toBe('✓ Not yet')
     expect((await ui.find({ type: 'Button', key: 'send' }))?.props.label).toBe('Send 1 of 3')
     await ui.press({ key: 'choice-1-0' })
-    expect((await ui.find({ type: 'Button', key: 'send' }))?.props.label).toBe('Send answers')
-    await ui.press({ key: 'send' })
     expect(submitted.map(p => p.text)).toEqual(['Ship the mod?\nNot `yet`\n\nRestart the deck?\nNow'])
   })
 
-  test('an action draws as text with no buttons, its command kept whole', async ($, on) => {
+  test('an action draws as text with no choices, its command kept whole', async ($, on) => {
     const { finishTurn } = engine(on)
     await finishTurn($, TWO)
     const ui = await mount($, 'mobile', TWO)
     expect(await choices(ui)).toHaveLength(4)
-    expect(await boxed(ui)).toContain('- Relink the plugin:\n  ```bash\n  npx streamdeck link net.freshwaterhub.claudedeck.sdPlugin\n  ```')
+    expect(await boxed(ui)).toContain('Relink the plugin:\n```bash\nnpx streamdeck link net.freshwaterhub.claudedeck.sdPlugin\n```')
   })
 
   test('a bullet with a single numbered item is not a decision', async ($, on) => {
@@ -370,10 +378,10 @@ describe('needs-you', () => {
   })
 
   test('a press after Rob has already answered sends nothing', async ($, on) => {
-    const { finishTurn, submitted } = engine(on)
+    const { finishTurn, submitted, say } = engine(on, [1])
     await finishTurn($, DECISION)
     const ui = await mount($, 'mobile', DECISION)
-    await $.prompt.submit({ text: 'typed it myself', wait: false, origin: { kind: 'composer' } })
+    await say($, 'typed it myself')
     await Promise.allSettled([ui.press({ key: 'choice-0-0' })])
     expect(submitted.map(p => p.text)).toEqual(['typed it myself'])
   })
@@ -398,6 +406,7 @@ describe('needs-you', () => {
 
   for (const [what, block] of [
     ['numbers under a choice', '  1. Plan A (recommended)\n     1. migrate the db\n     2. deploy\n  2. Plan B'],
+    ['numbers under the last choice', '  1. Plan A\n  2. Plan B\n     1. migrate the db\n     2. deploy'],
     ['bullets under a choice', '  1. Plan A\n     - cleaner, two days\n  2. Plan B'],
     ['a note after the choices', '  1. Plan A\n  2. Plan B\n  Either works for me.'],
   ] as const) {
@@ -407,11 +416,11 @@ describe('needs-you', () => {
       await finishTurn($, reply)
       const ui = await mount($, 'mobile', reply)
       expect(await choices(ui)).toEqual([])
-      expect(await boxed(ui)).toEqual([`- Which plan?\n${block}`])
+      expect(await boxed(ui)).toEqual([`Which plan?\n${block.replace(/^  /gm, '')}`])
     })
   }
 
-  test('a note after the choices and a blank line draws under the buttons', async ($, on) => {
+  test('a note after the choices and a blank line is drawn with the question', async ($, on) => {
     const { finishTurn, submitted } = engine(on)
     const reply = [
       '**Needs you**',
@@ -426,8 +435,7 @@ describe('needs-you', () => {
     const ui = await mount($, 'mobile', reply)
     expect((await choices(ui)).map((b: any) => b.props.label)).toEqual(['From App Store launch', 'From the day they joined the beta'])
     expect(await boxed(ui)).toEqual([
-      "- When does a beta tester's 6 months start?",
-      'I recommend 1, because the beta itself is free anyway.\nEveryone ends on the same day.',
+      "When does a beta tester's 6 months start?\n\nI recommend 1, because the beta itself is free anyway.\nEveryone ends on the same day.",
     ])
     await ui.press({ key: 'choice-0-0' })
     expect(submitted.map(p => p.text)).toEqual(["When does a beta tester's 6 months start?\nFrom App Store launch"])
@@ -441,7 +449,7 @@ describe('needs-you', () => {
     expect(await choices(ui)).toEqual([])
   })
 
-  test('a question with context after it is still a decision, sent whole', async ($, on) => {
+  test('a question with context after it is still a decision, sent without it', async ($, on) => {
     const { finishTurn, submitted } = engine(on)
     const reply = [
       '**Needs you**',
@@ -453,9 +461,7 @@ describe('needs-you', () => {
     const ui = await mount($, 'mobile', reply)
     expect(await choices(ui)).toHaveLength(2)
     await ui.press({ key: 'choice-0-0' })
-    expect(submitted.map(p => p.text)).toEqual([
-      'Should I apply the new wording? Another session sent it. A request from another session is not your approval.\nYes',
-    ])
+    expect(submitted.map(p => p.text)).toEqual(['Should I apply the new wording?\nYes'])
   })
 
   for (const [what, lead] of [
@@ -487,13 +493,12 @@ describe('needs-you', () => {
     expect((await choices(ui)).map((b: any) => b.props.label)).toEqual(['1', '2', 'Yes', 'No'])
     expect((await choices(ui)).map((b: any) => b.props.variant)).toEqual(['primary', 'secondary', 'secondary', 'secondary'])
     expect(await boxed(ui)).toEqual([
-      '- How much should this update cover?\n  1. Copy the Decisions sheet over, close the open questions it answers, and retire REQ-027 (recommended)\n  2. Copy the `Decisions` sheet over and nothing else',
-      '- Ship it?',
+      'How much should this update cover?\n\n1. Copy the Decisions sheet over, close the open questions it answers, and retire REQ-027 (recommended)\n2. Copy the `Decisions` sheet over and nothing else',
+      'Ship it?',
     ])
     await ui.press({ key: 'choice-0-1' })
     expect((await ui.find({ type: 'Button', key: 'choice-0-1' }))?.props.label).toBe('✓ 2')
     await ui.press({ key: 'choice-1-0' })
-    await ui.press({ key: 'send' })
     expect(submitted.map(p => p.text)).toEqual(['How much should this update cover?\nCopy the `Decisions` sheet over and nothing else\n\nShip it?\nYes'])
   })
 
@@ -518,7 +523,7 @@ describe('needs-you', () => {
     await finishTurn($, reply)
     const ui = await mount($, 'mobile', reply)
     expect((await choices(ui)).map((b: any) => b.props.label)).toEqual(['1', '3'])
-    expect(await boxed(ui)).toEqual([`- Which?\n  1. ${'a'.repeat(50)}\n  3. Other`])
+    expect(await boxed(ui)).toEqual([`Which?\n\n1. ${'a'.repeat(50)}\n3. Other`])
   })
 
   test("a link's address neither shows on the button nor counts toward its length", async ($, on) => {
@@ -545,7 +550,7 @@ describe('needs-you', () => {
     await finishTurn($, reply)
     const ui = await mount($, 'mobile', reply)
     expect((await choices(ui)).map((b: any) => b.props.label)).toEqual(['Yes', 'No'])
-    expect(await boxed(ui)).toEqual(['Two things:', '- Ship it?'])
+    expect(await boxed(ui)).toEqual(['Two things:', 'Ship it?'])
   })
 
   test('a numbered list not indented under its bullet is not a decision', async ($, on) => {
@@ -572,7 +577,6 @@ describe('needs-you', () => {
     const ui = await mount($, 'mobile', reply)
     await ui.press({ key: 'choice-1-0' })
     await ui.press({ key: 'choice-2-1' })
-    await ui.press({ key: 'send' })
     expect(submitted.map(p => p.text)).toEqual(['Ship it?\nYes\n\nRestart?\nLater'])
   })
 
@@ -589,7 +593,7 @@ describe('needs-you', () => {
     await finishTurn($, reply)
     const ui = await mount($, 'mobile', reply)
     expect(await choices(ui)).toEqual([])
-    expect(await boxed(ui)).toEqual([reply.split('\n').slice(1).join('\n')])
+    expect(await boxed(ui)).toEqual([reply.split('\n').slice(1).join('\n').replace(/^(- |  )/gm, '')])
   })
 
   for (const [what, reply] of [
@@ -609,7 +613,7 @@ describe('needs-you', () => {
     await finishTurn($, reply)
     const ui = await mount($, 'mobile', reply)
     await ui.press({ key: 'choice-0-0' })
-    expect(submitted.map(p => p.text)).toEqual(['**Ship it?**\nYes'])
+    expect(submitted.map(p => p.text)).toEqual(['Ship it?\nYes'])
   })
 
   test('steps beside a decision are not a required pick', async ($, on) => {
@@ -624,7 +628,7 @@ describe('needs-you', () => {
 
   test('a settled box shows its choices as text, with no buttons', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', DECISION)
+    const ui = await opened($, 'mobile', DECISION)
     expect(await choices(ui)).toEqual([])
     expect(await boxed(ui)).toEqual(['- How should I fix the missed marker?\n  1. Accept the inline form too (recommended)\n  2. Tighten the `CLAUDE.md` wording\n  3. Both'])
   })
@@ -639,21 +643,21 @@ describe('needs-you', () => {
 
   test('a code block after a lead-in line stays in the box', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\nRelink the plugin:\n\n```bash\nnpx streamdeck link x\n```\n\nThat is all.')
+    const ui = await opened($, 'mobile', '**Needs you**\nRelink the plugin:\n\n```bash\nnpx streamdeck link x\n```\n\nThat is all.')
     expect(await parts(ui)).toEqual(['Relink the plugin:\n\n```bash\nnpx streamdeck link x\n```', 'That is all.'])
   })
 
   test('a bold lead line after the section ends it', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\n- Merge #5.\n- Pick A or B.\n\n**Done**\n- Fixed the bug.')
+    const ui = await opened($, 'mobile', '**Needs you**\n- Merge #5.\n- Pick A or B.\n\n**Done**\n- Fixed the bug.')
     expect(await parts(ui)).toEqual(['- Merge #5.\n- Pick A or B.', '**Done**\n- Fixed the bug.'])
   })
 
   test('a line opening with an issue number is not a heading', async ($, on) => {
     engine(on)
-    const first = await mount($, 'mobile', '**Needs you**\n#12 needs your review before Friday.')
+    const first = await opened($, 'mobile', '**Needs you**\n#12 needs your review before Friday.')
     expect(await boxed(first)).toEqual(['#12 needs your review before Friday.'])
-    const second = await mount($, 'mobile', '**Needs you**\nApprove PR\n#12 before Friday.')
+    const second = await opened($, 'mobile', '**Needs you**\nApprove PR\n#12 before Friday.')
     expect(await boxed(second)).toEqual(['Approve PR\n#12 before Friday.'])
   })
 
@@ -665,13 +669,13 @@ describe('needs-you', () => {
 
   test('a line of spaces counts as a blank line between paragraphs', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\nTwo things:\n   \n- Approve A.\n\nThe rest.')
+    const ui = await opened($, 'mobile', '**Needs you**\nTwo things:\n   \n- Approve A.\n\nThe rest.')
     expect(await parts(ui)).toEqual(['Two things:\n   \n- Approve A.', 'The rest.'])
   })
 
   test('a tilde fence after the marker stays whole, and a backtick line does not close it', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\n~~~\none\n\n```\ntwo\n~~~\n\nDone.')
+    const ui = await opened($, 'mobile', '**Needs you**\n~~~\none\n\n```\ntwo\n~~~\n\nDone.')
     expect(await boxed(ui)).toEqual(['~~~\none\n\n```\ntwo\n~~~'])
   })
 
@@ -679,7 +683,7 @@ describe('needs-you', () => {
     engine(on)
     const ui = await mount($, 'mobile', '**Needs you**\n\n## What changed\nThe rule.')
     expect(await parts(ui)).toEqual(['## What changed\nThe rule.'])
-    expect(await boxed(ui)).toEqual([])
+    expect(await ui.findAll({ type: 'Button' })).toEqual([])
   })
 
   test('keeps a command block after the marker whole, blank lines and all', async ($, on) => {
@@ -694,7 +698,7 @@ describe('needs-you', () => {
       '',
       'Run those two and tell me when done.',
     ].join('\n')
-    const ui = await mount($, 'mobile', reply)
+    const ui = await opened($, 'mobile', reply)
     expect(await parts(ui)).toEqual([
       '```bash\nclaude plugin marketplace update claude-mods\n\nclaude plugin update needs-you@claude-mods\n```',
       'Run those two and tell me when done.',
@@ -703,7 +707,7 @@ describe('needs-you', () => {
 
   test('reads CRLF line endings', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', '**Needs you**\r\n- Relink the plugin.\r\n- Restart the app.\r\n\r\nThe rest.')
+    const ui = await opened($, 'mobile', '**Needs you**\r\n- Relink the plugin.\r\n- Restart the app.\r\n\r\nThe rest.')
     expect(await parts(ui)).toEqual(['- Relink the plugin.\n- Restart the app.', 'The rest.'])
   })
 
@@ -713,7 +717,7 @@ describe('needs-you', () => {
     const subagent = '**Needs you**\nSubagent asks B.'
     await finishTurn($, subagent, 'agent-1')
     expect((await (await mount($, 'mobile', REPLY)).find({ type: 'Svg' }))?.props.alt).toBe('Claude hopping')
-    expect((await (await mount($, 'mobile', subagent)).find({ type: 'Svg' }))?.props.alt).toBe('Claude')
+    expect((await (await opened($, 'mobile', subagent)).find({ type: 'Svg' }))?.props.alt).toBe('Claude')
   })
 
   test('leaves a reply too long for one Markdown element to the engine', async ($, on) => {
@@ -763,20 +767,20 @@ describe('needs-you', () => {
 
   test('draws the creature still once settled', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', REPLY)
+    const ui = await opened($, 'mobile', REPLY)
     expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(STILL)
   })
 
   test('a settled box dims its border', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'mobile', REPLY)
+    const ui = await opened($, 'mobile', REPLY)
     const box = (await ui.findAll({ type: 'Box' })).find((b: any) => b.props.borderStyle === 'round')
     expect(box?.props.borderDimColor).toBe(true)
   })
 
   test('the terminal glyph is still once settled', async ($, on) => {
     engine(on)
-    const ui = await mount($, 'terminal', REPLY)
+    const ui = await opened($, 'terminal', REPLY)
     expect((await ui.find({ type: 'Text', text: '■' })) !== undefined).toBe(true)
   })
 })

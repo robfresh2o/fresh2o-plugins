@@ -15,33 +15,46 @@ const THREE = [
 
 const APP_EVENT = '<ci-monitor-event>CI passed on the pull request.</ci-monitor-event>'
 
+/** The small model beneath the plugin. It finds no repeats, and says `dealt` of any message. */
+function modelBeneath(on: any, model: { dealt: number[] }) {
+  on('model.complete', () => {
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+    return { value: { isAnswered: true, text: JSON.stringify({ why: '', repeats: [], dealt: model.dealt }), usage } }
+  })
+}
+
 /** Stands in for the engine beneath the plugin, as in register.test.ts. */
 function engine(on: any) {
   const last = { text: '' }
   const submitted: string[] = []
-  const filled: Array<{ text: string; mode?: string }> = []
+  const notes: unknown[] = []
+  /** The requests, by number, that the model says the next message deals with. */
+  const model = { dealt: [] as number[] }
+  const clock = mock.clock(on)
   on('turn.complete', () => ({ text: last.text }))
   on('prompt.submit', (_$: unknown, e: any) => {
     submitted.push(e.text)
+    notes.push(e.context)
     return e
   })
-  const draft = { text: '', isShut: false }
-  on('prompt.read', () => ({ value: { text: draft.text, cursor: 0 } }))
-  on('prompt.fill', (_$: unknown, e: any) => {
-    filled.push({ text: e.text, mode: e.mode })
-    return { isFilled: !draft.isShut, text: e.text, cursor: 0 }
-  })
+  modelBeneath(on, model)
   on('ui.render', ($: any, e: any) => $.ui.resolve(e).Text({ children: `engine: ${e.props.text ?? ''}` }))
   return {
     last,
     submitted,
-    filled,
-    draft,
+    notes,
+    model,
+    clock,
     reply: async ($: any, text: string) => {
       last.text = text
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
     },
-    say: ($: any, text: string, kind = 'composer', more = {}) => $.prompt.submit({ text, wait: false, origin: { kind }, ...more }),
+    /** Sends a prompt, and lets the model say what it deals with. */
+    say: async ($: any, text: string, kind = 'composer', more = {}) => {
+      await $.prompt.submit({ text, wait: false, origin: { kind }, ...more })
+      await clock.advance(0)
+      await clock.settle?.()
+    },
   }
 }
 
@@ -60,6 +73,12 @@ const band = ($: any, surface = 'desktop', props = {}) =>
 const labels = async (ui: any) => (await ui.findAll({ type: 'Button' })).map((b: any) => b.props.label)
 /** Presses a button above the prompt by the words on it. */
 const pressAbove = async (ui: any, label: string) => ui.press({ key: (await ui.findAll({ type: 'Button' })).find((b: any) => b.props.label === label)?.props.key })
+/** Opens up the line a settled ask leaves in the chat, and reopens it from there. */
+const reopenIn = async ($: any, reply: string, surface = 'mobile') => {
+  const ui = await message($, reply, surface)
+  if ((await ui.find({ key: 'show' })) !== undefined) await ui.press({ key: 'show' })
+  await ui.press({ key: 'reopen' })
+}
 const isOpen = async ($: any, reply: string) => (await (await message($, reply)).find({ type: 'Svg' }))?.props.alt === 'Claude hopping'
 
 describe('what closes an ask', () => {
@@ -72,8 +91,9 @@ describe('what closes an ask', () => {
     ['a continuation', 'auto-continuation', 'Continue.'],
   ] as const) {
     test(`${what} leaves it open`, async ($, on) => {
-      const { reply, say } = engine(on)
+      const { reply, say, model } = engine(on)
       await reply($, APPLES)
+      model.dealt = [1]
       await say($, text, kind)
       await reply($, 'Noted.')
       expect(await isOpen($, APPLES)).toBe(true)
@@ -81,9 +101,10 @@ describe('what closes an ask', () => {
   }
 
   for (const kind of ['composer', 'bridge', 'sdk']) {
-    test(`a message Rob types closes it (${kind})`, async ($, on) => {
-      const { reply, say, submitted } = engine(on)
+    test(`a message Rob types closes it when the model says it deals with it (${kind})`, async ($, on) => {
+      const { reply, say, submitted, model } = engine(on)
       await reply($, APPLES)
+      model.dealt = [1]
       await say($, 'the red ones', kind)
       expect(submitted).toEqual(['the red ones'])
       expect(await isOpen($, APPLES)).toBe(false)
@@ -91,8 +112,9 @@ describe('what closes an ask', () => {
   }
 
   test('a slash command leaves it open', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, APPLES)
+    model.dealt = [1]
     await say($, '/compact', 'composer', { command: { name: 'compact' } })
     expect(await isOpen($, APPLES)).toBe(true)
   })
@@ -121,7 +143,7 @@ describe('several asks', () => {
     const again = `Morning.\n\n${APPLES.replace(' (recommended)', '').replace('Russet', 'Russet (recommended)')}\n- And one more thing to do.`
     await reply($, `${APPLES}\n- Water the plants.`)
     await reply($, again)
-    expect(await labels(await message($, `${APPLES}\n- Water the plants.`))).toEqual(['Done', 'Explain', 'Dismiss'])
+    expect(await labels(await message($, `${APPLES}\n- Water the plants.`))).toEqual(['Done', 'Dismiss'])
   })
 
   for (const [first, second] of [
@@ -187,12 +209,11 @@ describe('several asks', () => {
   }
 
   test('"Still open" in other words leaves both open, and never closes another', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply } = engine(on)
     const header = '**Needs you**\n- Which colour should the header be?\n  1. Red\n  2. Blue\n- Which size should the header be?\n  1. Big\n  2. Small'
     await reply($, header)
-    await say($, 'Which colour should the header be? what did we use before?')
-    await reply($, '**Needs you**\n- Still open: which colour should the header be?\n  1. Red\n  2. Blue')
-    expect(await (await message($, header)).find({ key: 'choice-1-0' }) !== undefined).toBe(true)
+    await reply($, '**Needs you**\n- Still open: which colour should the page header be?\n  1. Red\n  2. Blue')
+    expect(await labels(await message($, header))).toEqual(['Red', 'Blue', 'Big', 'Small', 'Dismiss'])
   })
 
   test('answering one ask leaves the same places in another open', async ($, on) => {
@@ -200,8 +221,11 @@ describe('several asks', () => {
     const two = `${FENCE}\n- Water the plants.`
     await reply($, two)
     await reply($, THREE)
-    await (await message($, THREE)).press({ key: 'accept' })
-    expect(await labels(await message($, two))).toEqual(['Green', 'Black', 'Something else', 'Explain', 'Done', 'Explain', 'Dismiss'])
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-0' })
+    await ui.press({ key: 'choice-1-0' })
+    expect(await labels(await message($, THREE))).toEqual(['Done', 'Dismiss'])
+    expect(await labels(await message($, two))).toEqual(['Green', 'Black', 'Done', 'Dismiss'])
   })
 
   test('keeps the eight newest', async ($, on) => {
@@ -237,17 +261,17 @@ describe('answering part of a box', () => {
     await ui.press({ key: 'choice-1-1' })
     expect(submitted[1]).toBe('Which branch does it land on?\nrelease')
     await ui.press({ key: 'done-2' })
-    expect(submitted[2]).toBe('Restart the Claude app.\nDone')
+    expect(submitted[2]).toBe('Restart the Claude app\nDone')
     expect(await isOpen($, THREE)).toBe(false)
   })
 
   test('an answered question is drawn without its markup', async ($, on) => {
     const { reply } = engine(on)
-    const text = '**Needs you**\n- **Name.** Is `**bold**` [right](https://example.com)?\n  1. Yes\n  2. No\n- Restart it.'
+    const text = '**Needs you**\n- Is `**bold**` [right](https://example.com)?\n  1. Yes\n  2. No\n- Restart it.'
     await reply($, text)
     const ui = await message($, text)
     await ui.press({ key: 'choice-0-0' })
-    expect(await ui.find({ type: 'Text', text: '✓ Name. Is **bold** right?' }) !== undefined).toBe(true)
+    expect(await ui.find({ type: 'Text', text: '✓ Is **bold** right?' }) !== undefined).toBe(true)
   })
 
   test('pressing a pick again takes it back', async ($, on) => {
@@ -271,6 +295,30 @@ describe('answering part of a box', () => {
     expect(await ui.find({ key: 'choice-1-0' }) !== undefined).toBe(true)
   })
 
+  test('Claude is not told that a question still waits when its answer goes with the message', async ($, on) => {
+    const { reply, say, notes } = engine(on)
+    await reply($, THREE)
+    const ui = await band($)
+    await pressAbove(ui, 'No')
+    await pressAbove(ui, 'Back')
+    await say($, 'and tell Anna')
+    expect(JSON.stringify(notes)).not.toContain('Ship the mod?')
+  })
+
+  test('what Claude is told goes after what others tell it', async ($, on) => {
+    const { reply, say, notes } = engine(on)
+    await reply($, APPLES)
+    await say($, 'why?', 'composer', { context: ['From another mod.'] })
+    expect(notes).toEqual([['From another mod.', expect.stringContaining('"Which apples should I buy?"')]])
+  })
+
+  test('an answer to a question still open does not say it is still open', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, APPLES.replace('Which', 'Still open: which'))
+    await pressAbove(await band($), 'Russet')
+    expect(submitted).toEqual(['which apples should I buy?\nRusset'])
+  })
+
   test("an app event does not carry Rob's picks", async ($, on) => {
     const { reply, say, submitted } = engine(on)
     await reply($, THREE)
@@ -280,112 +328,14 @@ describe('answering part of a box', () => {
     expect((await (await message($, THREE)).find({ key: 'choice-0-0' }))?.props.label).toBe('✓ Yes')
   })
 
-  test('Something else puts the question in the prompt box, and answering it settles that one alone', async ($, on) => {
-    const { reply, say, filled, submitted } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await ui.press({ key: 'choice-0-0' })
-    await ui.press({ key: 'other-0' })
-    expect(filled).toEqual([{ text: 'Ship the mod?\n', mode: 'append' }])
-    await say($, 'Ship the mod?\nTomorrow')
-    // His words stand in place of the pick he had made.
-    expect(submitted).toEqual(['Ship the mod?\nTomorrow'])
-    const after = await message($, THREE)
-    expect(await after.find({ key: 'choice-0-0' })).toBe(undefined)
-    expect(await after.find({ key: 'choice-1-0' }) !== undefined).toBe(true)
-  })
-
-  test('Something else starts a new paragraph after what is already typed', async ($, on) => {
-    const { reply, filled, draft } = engine(on)
-    draft.text = 'Which one was first?'
-    await reply($, APPLES)
-    await (await message($, APPLES)).press({ key: 'other-0' })
-    expect(filled).toEqual([{ text: '\n\nWhich apples should I buy?\n', mode: 'append' }])
-  })
-
-  test('Something else says when the prompt box cannot take the question', async ($, on) => {
-    const { reply, draft } = engine(on)
-    const toasts: string[] = []
-    on('ui.toast', (_$: unknown, e: any) => {
-      toasts.push(e.text)
-      return { value: undefined }
-    })
-    draft.isShut = true
-    await reply($, APPLES)
-    await (await message($, APPLES)).press({ key: 'other-0' })
-    expect(toasts).toEqual(['The prompt box could not take the question.'])
-  })
-
-  test('a quoted question is known whatever its spacing', async ($, on) => {
-    const { reply, say } = engine(on)
-    await reply($, THREE)
-    await say($, '> Which branch does\n  it land on?'.replace('> ', '') + '\nrelease')
-    const ui = await message($, THREE)
-    expect(await ui.find({ key: 'choice-1-0' })).toBe(undefined)
-    expect(await ui.find({ key: 'choice-0-0' }) !== undefined).toBe(true)
-  })
-
-  test('Explain asks once and leaves the question open', async ($, on) => {
+  test('two quick presses of Send send once, with a pick made as it is pressed', async ($, on) => {
     const { reply, submitted } = engine(on)
-    await reply($, APPLES)
-    const ui = await message($, APPLES)
-    await Promise.allSettled([ui.press({ key: 'explain-0' }), ui.press({ key: 'explain-0' })])
-    expect(submitted).toEqual(["Can you explain this more simply before I answer it? I haven't decided yet.\n\nWhich apples should I buy?"])
-    expect(await isOpen($, APPLES)).toBe(true)
-    await reply($, 'Braeburns keep longer.')
-    expect(await (await message($, APPLES)).find({ key: 'explain-0' }) !== undefined).toBe(true)
-  })
-
-  test('accepts every recommended choice in one press, and leaves actions open', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, THREE)
-    await (await message($, THREE)).press({ key: 'accept' })
-    expect(submitted).toEqual(['Ship the mod?\nYes\n\nWhich branch does it land on?\nmain'])
-    expect(await labels(await message($, THREE))).toEqual(['Done', 'Explain', 'Dismiss'])
-  })
-
-  test('a pick already made stands when the rest are accepted', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
+    const four = `${THREE}\n- And the fence?\n  1. Green\n  2. Black`
+    await reply($, four)
+    const ui = await message($, four)
     await ui.press({ key: 'choice-0-1' })
-    await ui.press({ key: 'accept' })
-    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nmain'])
-  })
-
-  test('offers no accept-all once every decision is picked', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await ui.press({ key: 'choice-0-0' })
-    expect((await ui.find({ key: 'accept' }))?.props.label).toBe('Send, with recommended for the rest')
-    await ui.press({ key: 'choice-1-0' })
-    expect(await ui.find({ key: 'accept' })).toBe(undefined)
-  })
-
-  test('two quick presses of accept-all send once', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await Promise.allSettled([ui.press({ key: 'accept' }), ui.press({ key: 'accept' })])
-    expect(submitted).toHaveLength(1)
-  })
-
-  test('accept-all goes by the picks as they stand when it is pressed with one', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await Promise.allSettled([ui.press({ key: 'choice-0-1' }), ui.press({ key: 'accept' })])
-    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nmain'])
-  })
-
-  test('send goes by the picks as they stand when it is pressed with one', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await ui.press({ key: 'choice-0-1' })
-    await Promise.allSettled([ui.press({ key: 'choice-1-1' }), ui.press({ key: 'send' })])
-    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nrelease'])
+    await Promise.allSettled([ui.press({ key: 'choice-1-1' }), ui.press({ key: 'send' }), ui.press({ key: 'send' })])
+    expect(submitted).toEqual(["Ship the mod?\nNo\n\nWhich branch does it land on?\nrelease\n\n(I haven't answered the other question yet.)"])
   })
 
   test('two quick presses on the last decision send once while an action is open', async ($, on) => {
@@ -403,22 +353,15 @@ describe('answering part of a box', () => {
     await reply($, text)
     const ui = await message($, text)
     await ui.press({ key: 'done-1' })
-    await ui.press({ key: 'choice-0-0' })
     expect(submitted).toEqual([])
-    await ui.press({ key: 'send' })
-    expect(submitted).toEqual(['Which apples should I buy?\nBraeburn\n\nWater the plants.\nDone'])
+    await ui.press({ key: 'choice-0-0' })
+    expect(submitted).toEqual(['Which apples should I buy?\nBraeburn\n\nWater the plants\nDone'])
   })
 
-  test('offers no accept-all when a decision has no recommendation', async ($, on) => {
-    const { reply } = engine(on)
-    const text = `${APPLES}\n- And the fence colour?\n  1. Green\n  2. Black`
-    await reply($, text)
-    expect(await (await message($, text)).find({ key: 'accept' })).toBe(undefined)
-  })
 })
 
 describe('above the prompt', () => {
-  const ONE = ['Hide', 'Braeburn', 'Russet', 'Something else', 'Explain', 'Dismiss']
+  const ONE = ['Hide', 'Dismiss', 'Braeburn', 'Russet']
   const buttons = async ($: any, surface = 'desktop', props = {}) => labels(await band($, surface, props))
 
   test('draws nothing until something is asked', async ($, on) => {
@@ -438,32 +381,26 @@ describe('above the prompt', () => {
     })
   }
 
-  test('a new reply lets Explain be pressed again on an earlier ask', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, APPLES)
-    await (await message($, APPLES)).press({ key: 'explain-0' })
-    expect(await buttons($)).not.toContain('Explain')
-    await reply($, FENCE)
-    expect(await buttons($)).toContain('Explain')
-  })
-
   for (const surface of ['desktop', 'terminal']) {
-    test(`the reply holds a line in place of the open box, and the box once it is settled (${surface})`, async ($, on) => {
+test(`the reply holds a line in place of the box, which opens up once it is settled (${surface})`, async ($, on) => {
       const { reply } = engine(on)
       const text = `Morning.\n\n${THREE}\n\nThe rest of the report.`
       await reply($, text)
       const ui = await message($, text, surface)
       const texts = async () => (await ui.findAll({ type: 'Text' })).map((one: any) => one.text)
       const markdown = async () => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
-      expect(await texts()).toEqual(['Needs you', '3 things, above the prompt box'])
+      expect(await texts()).toEqual(['Needs you', '3 things'])
       expect(await markdown()).toEqual(['Morning.', 'The rest of the report.'])
       expect(await labels(ui)).toEqual([])
-      await pressAbove(await band($), 'Dismiss')
-      expect(await texts()).toContain('2 things, above the prompt box')
-      await pressAbove(await band($), 'Dismiss')
-      await pressAbove(await band($), 'Dismiss')
-      expect(await markdown()).toContain(THREE.split('\n').slice(1).join('\n'))
-      expect(await labels(ui)).toEqual(['Reopen'])
+      for (let i = 0; i < 3; i++) {
+        expect(await labels(ui)).toEqual([])
+        await pressAbove(await band($), 'Dismiss')
+      }
+      expect(await texts()).toEqual(['Needs you', '3 things'])
+      expect(await labels(ui)).toEqual(['Show'])
+      await ui.press({ key: 'show' })
+      expect(await markdown()).toEqual(['Morning.', THREE.split('\n').slice(1).join('\n'), 'The rest of the report.'])
+      expect(await labels(ui)).toEqual(['Hide', 'Reopen'])
     })
   }
 
@@ -471,7 +408,7 @@ describe('above the prompt', () => {
     test(`the reply keeps the box and its buttons (${surface})`, async ($, on) => {
       const { reply } = engine(on)
       await reply($, APPLES)
-      expect(await labels(await message($, APPLES, surface))).toEqual(['Braeburn', 'Russet', 'Something else', 'Explain', 'Dismiss'])
+      expect(await labels(await message($, APPLES, surface))).toEqual(['Braeburn', 'Russet', 'Dismiss'])
     })
   }
 
@@ -482,29 +419,37 @@ describe('above the prompt', () => {
     expect(await words(await band($))).not.toContain('▲')
   })
 
-  test('no two rows of buttons are closer than md, which is what the desktop app needs to part them', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, THREE)
-    await pressAbove(await band($), 'Yes')
-    for (const ui of [await band($), await message($, THREE)]) {
+  for (const where of ['above the prompt', 'in the reply']) {
+    test(`no two rows of buttons ${where} are closer than md, which is what the desktop app needs to part them`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, THREE)
+      await pressAbove(await band($), 'Yes')
+      const ui = where === 'in the reply' ? await message($, THREE) : await band($)
       const boxes = await ui.findAll({ type: 'Box' })
-      const holds = (node: any): boolean => node?.type === 'Button' || (node?.children ?? []).some(holds)
       const wraps = boxes.filter((one: any) => one.props.flexWrap === 'wrap')
-      expect(wraps.length).toBeGreaterThan(1)
+      expect(wraps.length).toBeGreaterThan(0)
       expect(wraps.map((one: any) => one.props.rowGap)).toEqual(wraps.map(() => 'md'))
-      const isRow = (node: any) => node?.type === 'Box' && node.props.flexWrap === 'wrap'
-      const last = boxes.filter((one: any) => one.props.flexDirection === 'column' && isRow((one.children ?? []).at(-1)) && one.children.filter(holds).length > 1)
-      expect(last.length).toBeGreaterThan(0)
-      for (const one of last) expect(['md', 'lg']).toContain(one.props.rowGap)
-    }
-  })
+      const holds = (node: any): boolean => node?.type === 'Button' || (node?.children ?? []).some(holds)
+      /** Whether the first or the last thing drawn in this is a row of buttons. */
+      const isEdge = (node: any, at: 0 | -1): boolean => (node?.type === 'Box' && node.props.flexDirection === 'column' ? isEdge(node.children?.at(at), at) : holds(node))
+      const gaps = boxes
+        .filter((one: any) => one.props.flexDirection === 'column')
+        .flatMap((one: any) => one.children.slice(1).flatMap((next: any, i: number) => (isEdge(one.children[i], -1) && isEdge(next, 0) ? [one.props.rowGap] : [])))
+      expect(gaps.length).toBeGreaterThan(0)
+      for (const gap of gaps) expect(['md', 'lg']).toContain(gap)
+    })
+  }
 
-  test('a new ask ends the offer to reopen the last ones', async ($, on) => {
-    const { reply, say } = engine(on)
+  test('a new ask leaves the offer to reopen what a message closed, until his next message', async ($, on) => {
+    const { reply, say, model } = engine(on)
     await reply($, APPLES)
+    model.dealt = [1]
     await say($, 'can you catch me up?')
     await reply($, FENCE)
     await (await message($, FENCE)).press({ key: 'choice-0-0' })
+    expect(await buttons($)).toEqual(['Reopen', 'OK'])
+    model.dealt = []
+    await say($, 'thanks')
     expect(await buttons($)).toEqual([])
   })
 
@@ -541,7 +486,11 @@ describe('above the prompt', () => {
     expect((await (await message($, FENCE)).find({ key: 'choice-0-1' }))?.props.label).toBe('Black')
   })
 
-  const words = async (ui: any) => (await ui.findAll({ type: 'Text' })).map((one: any) => one.text).filter((text: string) => text !== 'engine: ')
+  /** What is drawn to read: the plain text, less the row the engine draws beneath, then the Markdown. */
+  const words = async (ui: any) => {
+    const found = [...(await ui.findAll({ type: 'Text' })), ...(await ui.findAll({ type: 'Markdown' }))]
+    return found.map((one: any) => one.text).filter((text: string) => text !== 'engine: ')
+  }
 
   test('shows one question at a time, and a pick goes on to the next without one', async ($, on) => {
     const { reply, submitted } = engine(on)
@@ -550,16 +499,12 @@ describe('above the prompt', () => {
     const ui = await band($)
     expect(await words(ui)).toEqual(['Needs you', '1 of 3', 'Ship the mod?'])
     await pressAbove(ui, 'No')
-    expect(await words(ui)).toEqual(['Needs you', '2 of 3', 'Which branch does it land on?', 'Or type a message, and your picks go with it.'])
-    await pressAbove(ui, 'main')
-    expect(await words(ui)).toContain('Restart the Claude app.')
-    await pressAbove(ui, 'Done')
-    // With everything picked it is back at the first, and nothing has gone yet.
-    expect(await words(ui)).toContain('1 of 3')
-    expect(await labels(ui)).toContain('✓ No')
+    expect(await words(ui)).toEqual(['Needs you', '2 of 3', 'Which branch does it land on?'])
     expect(submitted).toEqual([])
-    await pressAbove(ui, 'Send answers')
-    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nmain\n\nRestart the Claude app.\nDone'])
+    await pressAbove(ui, 'main')
+    // The last decision sent both, and something to do is not one.
+    expect(submitted).toEqual(['Ship the mod?\nNo\n\nWhich branch does it land on?\nmain'])
+    expect(await words(ui)).toEqual(['Needs you', 'Restart the Claude app.'])
   })
 
   test('Back and Next turn through the questions and round again', async ($, on) => {
@@ -644,20 +589,6 @@ describe('above the prompt', () => {
     expect(await words(await band($))).toContain('Two?')
   })
 
-  test('a lead-in line alone is reason to offer More', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, '**Needs you**\nPR 7 deletes the old table.\n- Merge it?\n  1. Yes\n  2. No')
-    await reply($, 'CI is green.')
-    expect(await buttons($)).toContain('More')
-  })
-
-  test('accept-all says how many it answers', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, THREE)
-    await reply($, 'CI is green.')
-    expect(await buttons($)).toContain('Accept all 2 recommended')
-  })
-
   test('a pick in the reply does not turn the question above the prompt', async ($, on) => {
     const { reply } = engine(on)
     await reply($, FOUR)
@@ -665,47 +596,6 @@ describe('above the prompt', () => {
     await (await band($)).press({ key: 'next' })
     await (await message($, FOUR)).press({ key: 'choice-3-0' })
     expect(await words(await band($))).toContain('Two?')
-  })
-
-  test('the next question opens cut after one shown in full, and taking a pick back leaves it in full', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `**Needs you**\n- See [one](https://example.com). One?\n  1. Yes\n  2. No\n- See [two](https://example.com). Two?\n  1. Yes\n  2. No`)
-    await reply($, 'CI is green.')
-    const ui = await band($)
-    await pressAbove(ui, 'More')
-    await pressAbove(ui, 'Yes')
-    expect(await labels(ui)).toContain('More')
-    await pressAbove(ui, 'Back')
-    await pressAbove(ui, 'More')
-    await pressAbove(ui, '✓ Yes')
-    expect(await labels(ui)).toContain('Less')
-  })
-
-  test('More draws the line that leads in to the questions, and a link in a choice', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, '**Needs you**\nPR 7 deletes the old table.\n- Merge it?\n  1. Yes, as [planned](https://example.com)\n  2. No')
-    await reply($, 'CI is green.')
-    const ui = await band($)
-    expect(await ui.findAll({ type: 'Markdown' })).toEqual([])
-    await pressAbove(ui, 'More')
-    expect((await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)).toEqual([
-      'PR 7 deletes the old table.',
-      '- Merge it?\n  1. Yes, as [planned](https://example.com)\n  2. No',
-    ])
-  })
-
-  test('picks from several boxes go in one message', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, APPLES)
-    await reply($, FENCE)
-    await reply($, 'CI is green.')
-    const ui = await band($)
-    await pressAbove(ui, 'Russet')
-    expect(submitted).toEqual([])
-    await pressAbove(ui, 'Green')
-    await pressAbove(ui, 'Send answers')
-    expect(submitted).toEqual(['Which apples should I buy?\nRusset\n\nWhat colour is the garden fence going to be?\nGreen'])
-    expect(await buttons($)).toEqual([])
   })
 
   test('sending some says how many are left across the boxes', async ($, on) => {
@@ -726,87 +616,41 @@ describe('above the prompt', () => {
     const ui = await band($)
     await ui.press({ key: 'next' })
     await pressAbove(ui, 'Dismiss')
-    expect(await labels(await message($, THREE))).toEqual(['Yes', 'No', 'Something else', 'Explain', 'Done', 'Explain', 'Dismiss'])
+    expect(await labels(await message($, THREE))).toEqual(['Yes', 'No', 'Done', 'Dismiss'])
     expect(submitted).toEqual([])
   })
 
-  test('long choices are listed one to a line beside numbered buttons', async ($, on) => {
+  test('long choices are listed under the question, beside numbered buttons', async ($, on) => {
     const { reply } = engine(on)
     await reply($, `**Needs you**\n- Which way?\n  1. **Rewrite** ${'x'.repeat(40)} (recommended)\n  2. Leave it`)
     await reply($, 'CI is green.')
     const ui = await band($)
-    expect((await ui.findAll({ type: 'Text' })).slice(1, 4).map((one: any) => [one.text, one.props.maxLines])).toEqual([
-      ['Which way?', 3],
-      [`1. Rewrite ${'x'.repeat(40)} (recommended)`, 1],
-      ['2. Leave it', 1],
-    ])
-    expect(await labels(ui)).toEqual(['Hide', '1', '2', 'Something else', 'Explain', 'Dismiss'])
+    expect(await words(ui)).toEqual(['Needs you', 'Which way?', `1. **Rewrite** ${'x'.repeat(40)} (recommended)\n2. Leave it`])
+    expect(await labels(ui)).toEqual(['Hide', 'Dismiss', '1', '2'])
   })
 
-  for (const [length, isCut] of [[240, false], [241, true]] as const) {
-    test(`a question of ${length} characters is ${isCut ? 'cut to how it opens and what it asks' : 'drawn whole'}`, async ($, on) => {
-      const { reply } = engine(on)
-      const asks = 'Shall I ship `it`? See [the plan](https://example.com/a?b=c). **Now** or later?'
-      const plain = 'Shall I ship it? See the plan. Now or later?'
-      const context = `It is late. ${'x'.repeat(length - plain.length - 14)}. `
-      await reply($, `**Needs you**\n- ${context}${asks}\n  1. Now\n  2. Later`)
-      await reply($, 'CI is green.')
-      expect(await words(await band($, 'desktop', { bodyColumns: 400 }))).toContain(isCut ? `${context}… Shall I ship it? Now or later?` : context + plain)
-    })
-  }
+  test('the line that leads in to the questions is drawn, and a link in a choice', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\nPR 7 deletes the old table.\n- Merge it?\n  1. Yes, as [planned](https://example.com)\n  2. No')
+    await reply($, 'CI is green.')
+    const ui = await band($)
+    expect(await words(ui)).toEqual(['Needs you', 'PR 7 deletes the old table.', 'Merge it?', '1. Yes, as [planned](https://example.com)\n2. No'])
+    expect(await labels(ui)).toEqual(['Hide', 'Dismiss', 'Yes, as planned', 'No'])
+  })
 
-  test('a long action with no question in it is drawn from its start', async ($, on) => {
+  test('a long action with no question in it is drawn whole', async ($, on) => {
     const { reply } = engine(on)
     const text = `Restart the app. ${'Then wait a while. '.repeat(20)}`.trim()
     await reply($, `**Needs you**\n- ${text}`)
     await reply($, 'CI is green.')
-    expect(await words(await band($))).toContain(text)
+    expect(await words(await band($))).toEqual(['Needs you', text])
   })
 
-  test('a link inside bold loses its address', async ($, on) => {
+  test('a link inside a bold title keeps its address in the box, and loses it in the line in the chat', async ($, on) => {
     const { reply } = engine(on)
     await reply($, '**Needs you**\n- **Is [the page](https://example.com) ready?**')
-    await reply($, 'CI is green.')
-    expect(await words(await band($))).toContain('Is the page ready?')
-  })
-
-  test('an action is drawn without its code block', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, '**Needs you**\n- Run this:\n  ```bash\n  make it so\n  ```')
-    await reply($, 'CI is green.')
-    expect(await words(await band($))).toEqual(['Needs you', 'Run this:'])
-  })
-
-  test('More draws all of a question, Less cuts it again, and turning starts afresh', async ($, on) => {
-    const { reply } = engine(on)
-    const context = 'The build is slow because of the cache. '.repeat(8)
-    await reply($, `**Needs you**\n- ${context}Shall I clear it?\n  1. Yes\n  2. No\n\n  It takes a minute.\n- And the logs?\n  1. Yes\n  2. No`)
-    await reply($, 'CI is green.')
-    const ui = await band($, 'desktop', { bodyColumns: 120 })
-    const markdown = async () => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
-    const cut = `${'The build is slow because of the cache. '.repeat(5)}… Shall I clear it?`
-    expect(await words(ui)).toContain(cut)
-    expect(await markdown()).toEqual([])
-    await pressAbove(ui, 'More')
-    expect(await markdown()).toEqual([`- ${context}Shall I clear it?`, 'It takes a minute.'])
-    expect(await words(ui)).not.toContain(cut)
-    await pressAbove(ui, 'Less')
-    expect(await markdown()).toEqual([])
-    await pressAbove(ui, 'More')
-    await pressAbove(ui, 'Next')
-    expect(await labels(ui)).not.toContain('Less')
-    await pressAbove(ui, 'Back')
-    expect(await labels(ui)).toContain('More')
-  })
-
-  test('More lists long choices once', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `**Needs you**\n- Which way?\n  1. ${'y'.repeat(80)}\n  2. Leave it`)
-    await reply($, 'CI is green.')
-    const ui = await band($)
-    await pressAbove(ui, 'More')
-    expect(await words(ui)).toEqual(['Needs you'])
-    expect((await ui.find({ type: 'Markdown' }))?.text).toBe(`- Which way?\n  1. ${'y'.repeat(80)}\n  2. Leave it`)
+    expect(await words(await band($))).toEqual(['Needs you', '**Is [the page](https://example.com) ready?**'])
+    expect(await words(await message($, '**Needs you**\n- **Is [the page](https://example.com) ready?**', 'desktop'))).toEqual(['Needs you', 'Is the page ready?'])
   })
 
   test('Next turns to the same place in another box', async ($, on) => {
@@ -818,41 +662,6 @@ describe('above the prompt', () => {
     await ui.press({ key: 'next' })
     expect(await words(ui)).toContain('What colour is the garden fence going to be?')
   })
-
-  test('a choice on its own button is not cut, however narrow the window', async ($, on) => {
-    const { reply } = engine(on)
-    await reply($, `**Needs you**\n- Which?\n  1. ${'y'.repeat(35)}\n  2. B`)
-    await reply($, 'CI is green.')
-    expect(await buttons($, 'desktop', { bodyColumns: 40 })).not.toContain('More')
-  })
-
-  const x = (length: number) => 'x'.repeat(length)
-  // The drawing is 80 columns, 72 of them beside the creature.
-  for (const [what, text, isOffered] of [
-    ['a short question', 'Ship it?', false],
-    ['three full lines', `${x(72)} ${x(72)} ${x(71)}?`, false],
-    ['a character over three lines', `${x(72)} ${x(72)} ${x(72)}?`, true],
-    ['words that break into a fourth line', `${x(40)} ${x(40)} ${x(40)} ${x(40)}?`, true],
-    ['four words that fill two lines but for the spaces', `${x(36)} ${x(36)} ${x(36)} ${x(36)}?`, true],
-    ['one long word on three lines', `${x(215)}?`, false],
-    ['one long word on four lines', `${x(216)}?`, true],
-    ['a note under the choices', 'Ship it?\n  1. Yes\n  2. No\n\n  Either works.', true],
-    ['a code block', 'Run this:\n  ```\n  one\n  ```', true],
-    ['steps', 'Restart it:\n  1. Quit.\n  2. Open.', true],
-    ['bold and code', '**Read** `plan.md`.', false],
-    ['a link', 'Read [the plan](https://example.com).', true],
-    ['a link in a choice', 'Which?\n  1. [This](https://example.com)\n  2. That', true],
-    ['choices that fit a line each', `Which?\n  1. ${x(69)}\n  2. ${x(55)} (recommended)`, false],
-    ['a choice over a line', `Which?\n  1. ${x(70)}\n  2. B`, true],
-    ['a recommended choice over a line', `Which?\n  1. ${x(56)} (recommended)\n  2. B`, true],
-  ] as const) {
-    test(`${isOffered ? 'offers' : 'does not offer'} More for ${what}`, async ($, on) => {
-      const { reply } = engine(on)
-      await reply($, `**Needs you**\n- ${text}`)
-      await reply($, 'CI is green.')
-      expect((await buttons($)).includes('More')).toBe(isOffered)
-    })
-  }
 
   test('the folded line counts what is still open', async ($, on) => {
     const { reply } = engine(on)
@@ -872,8 +681,9 @@ describe('above the prompt', () => {
   })
 
   test('an ask closed by a typed message can be reopened until the next one', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, APPLES)
+    model.dealt = [1]
     await say($, 'can you catch me up?')
     const ui = await band($)
     expect(await ui.find({ type: 'Text', text: 'Your message closed 1 question.' }) !== undefined).toBe(true)
@@ -886,26 +696,48 @@ describe('above the prompt', () => {
 })
 
 describe('a settled box', () => {
+  test('closes up as it is reopened, and is a line again once settled', async ($, on) => {
+    engine(on)
+    await reopenIn($, APPLES)
+    expect(await labels(await message($, APPLES, 'desktop'))).toEqual([])
+    await pressAbove(await band($), 'Dismiss')
+    expect(await labels(await message($, APPLES, 'desktop'))).toEqual(['Show'])
+  })
+
+  test('stays opened up when another is, and its line is dim only once settled', async ($, on) => {
+    const { reply } = engine(on)
+    const isDim = async (text: string) => (await (await message($, text, 'desktop')).find({ type: 'Text', text: 'Needs you' }))?.props.dimColor
+    await reply($, APPLES)
+    expect(await isDim(APPLES)).toBe(false)
+    await (await message($, FENCE, 'desktop')).press({ key: 'hide' })
+    expect(await isDim(FENCE)).toBe(true)
+    await (await message($, FENCE, 'desktop')).press({ key: 'show' })
+    for (const text of [FENCE, THREE]) await (await message($, text, 'desktop')).press({ key: 'hide' })
+    for (const text of [FENCE, THREE]) expect(await labels(await message($, text, 'desktop'))).toEqual(['Show'])
+    for (const text of [FENCE, THREE]) await (await message($, text, 'desktop')).press({ key: 'show' })
+    for (const text of [FENCE, THREE]) expect(await labels(await message($, text, 'desktop'))).toEqual(['Hide', 'Reopen'])
+  })
+
   test('reopens with its buttons', async ($, on) => {
     engine(on)
-    const ui = await message($, APPLES)
-    expect(await labels(ui)).toEqual(['Reopen'])
-    await ui.press({ key: 'reopen' })
-    expect(await labels(ui)).toEqual(['Braeburn', 'Russet', 'Something else', 'Explain', 'Dismiss'])
+    await reopenIn($, APPLES)
+    expect(await labels(await message($, APPLES))).toEqual(['Braeburn', 'Russet', 'Dismiss'])
   })
 })
 
 describe('kept with the conversation', () => {
   test('every write of the asks lasts', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     const lasts: unknown[] = []
     on('state.set', (_$: unknown, e: any, next: any) => {
       lasts.push(e.lasts)
       return next(e)
     })
-    await reply($, APPLES)
-    await (await message($, APPLES)).press({ key: 'explain-0' })
-    await say($, 'braeburn')
+    await reply($, THREE)
+    await (await message($, THREE)).press({ key: 'choice-0-0' })
+    model.dealt = [1]
+    await say($, 'main')
+    await (await band($)).press({ key: 'fold' })
     expect(lasts.length).toBeGreaterThan(3)
     expect(new Set(lasts)).toEqual(new Set(['transcript']))
   })
@@ -916,10 +748,11 @@ describe('the closing line', () => {
     engine(on)
     on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'Hello.', scope: 'shared' }] }))
     const { sections } = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['desktop'], tools: [], outputStyle: null, traits: [] } as any)
-    expect(sections.map((s: any) => s.id)).toEqual(['intro', 'needs-you:closer'])
+    expect(sections.map((s: any) => s.id)).toEqual(['intro', 'needs-you:rules'])
     expect(sections[1]?.text).toContain('\nOver to you?\n')
-    expect(sections[1]?.text).toContain('repeat it and its choices word for word')
-    expect(sections[1]?.text).toContain('put steps to follow under a line that says what to do')
+    expect(sections[1]?.text).toContain('the section must hold everything needed to answer')
+    expect(sections[1]?.text).toContain('Never point outside it')
+    expect(sections[1]?.text).toContain("don't put it again")
   })
 
   test('is hidden from a reply with a section, whose box still opens', async ($, on) => {
@@ -928,7 +761,7 @@ describe('the closing line', () => {
     await reply($, text)
     expect(await isOpen($, text)).toBe(true)
     const drawn = (await (await message($, text)).findAll({ type: 'Markdown' })).map((m: any) => m.text)
-    expect(drawn).toEqual(['- Which apples should I buy?', 'The shop shuts at six.'])
+    expect(drawn).toEqual(['Which apples should I buy?', 'The shop shuts at six.'])
   })
 
   test('is hidden when it follows the section directly', async ($, on) => {
@@ -955,21 +788,94 @@ describe('reading a decision', () => {
     const { reply } = engine(on)
     const text = '**Needs you**\nShip it?\n\n1. Yes (recommended)\n2. No'
     await reply($, text)
-    expect(await labels(await message($, text))).toEqual(['Yes', 'No', 'Something else', 'Explain', 'Dismiss'])
+    expect(await labels(await message($, text))).toEqual(['Yes', 'No', 'Dismiss'])
   })
 
   test('bullets inside a code block are not items', async ($, on) => {
     const { reply } = engine(on)
     const text = '**Needs you**\nAdd this to the file:\n\n```yaml\n- one\n- two\n```'
     await reply($, text)
-    expect(await labels(await message($, text))).toEqual(['Done', 'Explain', 'Dismiss'])
+    expect(await labels(await message($, text))).toEqual(['Done', 'Dismiss'])
+  })
+
+  test('background that was not indented stays with a second question too', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, `${APPLES}\n\n- **Which milestone?**\n\nThere are two of them.\n\nShall I use the first?\n1. Yes, the first (recommended)\n2. The second`)
+    const ui = await band($)
+    await pressAbove(ui, 'Next')
+    expect(await labels(ui)).toContain('Yes, the first')
+  })
+
+  test('background that was not indented keeps a list nested under its own', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\n- **The plan**\n\nIt has:\n1. One part\n   - with a detail\n\nIs it right?\n1. Yes (recommended)')
+    expect((await (await band($)).findAll({ type: 'Markdown' })).map((one: any) => one.text)).toEqual(['It has:\n1. One part\n   - with a detail', 'Is it right?'])
+  })
+
+  for (const [what, rest] of [
+    ['under a later heading', 'The rest.\n\n## Next time\n\n1. Start early (recommended)'],
+    ['in a code block', 'An example:\n\n```\n1. Yes (recommended)\n```\n\nThe end.'],
+  ] as const) {
+    test(`a recommended choice ${what} is no part of the section`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, `**Needs you**\n- Restart it.\n\n${rest}`)
+      const drawn = (await (await band($)).findAll({ type: 'Markdown' })).map((one: any) => one.text)
+      expect(drawn).toEqual(['Restart it.'])
+    })
+  }
+
+  test('numbered lines in the code of a note are not the choices', async ($, on) => {
+    const { reply } = engine(on)
+    await reply($, '**Needs you**\n- Which?\n  1. This\n  2. That\n\n  ```\n  1. quit\n  2. open\n  ```')
+    expect(await labels(await band($))).toEqual(['Hide', 'Dismiss', 'This', 'That'])
   })
 
   test('a list of the things asked about is not a list of choices', async ($, on) => {
     const { reply } = engine(on)
     const text = '**Needs you**\nFor each of these, do you want it?\n\n1. The pace range (recommended)\n2. The briefing'
     await reply($, text)
-    expect(await labels(await message($, text))).toEqual(['Answer', 'Explain', 'Dismiss'])
+    expect(await labels(await message($, text))).toEqual(['Dismiss'])
+  })
+})
+
+describe("the title in the chat's line", () => {
+  const titled = async ($: any, reply: string) => (await (await message($, reply, 'desktop')).findAll({ type: 'Text' })).map((one: any) => one.text)[1]
+
+  for (const [what, text, title] of [
+    ['steps', '- Restart it:\n  1. Quit.\n  2. Open.', 'Restart it'],
+    ['bullets', '- Look at these:\n  - The plan.\n  - The budget.', 'Look at these'],
+    ['a command', '- Relink the plugin:\n  ```bash\n  make link\n  ```', 'Relink the plugin'],
+  ] as const) {
+    test(`leaves out ${what} on the lines under it`, async ($, on) => {
+      const { reply } = engine(on)
+      await reply($, `**Needs you**\n${text}`)
+      expect(await titled($, `**Needs you**\n${text}`)).toBe(title)
+    })
+  }
+
+  test('stands at the top of the box as plain text, unless only part of the line is bold', async ($, on) => {
+    const { reply } = engine(on)
+    const text = '**Needs you**\n- **Fix `a.ts`**\n\n  It is broken.'
+    await reply($, text)
+    const texts = async (ui: any) => (await ui.findAll({ type: 'Text' })).map((one: any) => one.text).filter((text: string) => text !== 'engine: ')
+    const markdown = async (ui: any) => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.text)
+    expect(await texts(await band($))).toEqual(['Needs you', 'Fix a.ts'])
+    expect(await markdown(await band($))).toEqual(['It is broken.'])
+    expect(await markdown(await message($, text))).toEqual(['**Fix a.ts**\n\nIt is broken.'])
+    await pressAbove(await band($), 'Dismiss')
+    await reply($, '**Needs you**\n- **Anna** and **Leo**\n\n  Both are waiting.')
+    expect(await texts(await band($))).toEqual(['Needs you'])
+    expect(await markdown(await band($))).toEqual(['**Anna** and **Leo**', 'Both are waiting.'])
+  })
+
+  test('is the first sentence, cut between words when it is long', async ($, on) => {
+    const { reply } = engine(on)
+    const late = '**Needs you**\n- Still open: it is late. Go home.'
+    const slow = `**Needs you**\n- The build is slow ${'and slow '.repeat(12)}today. Clear the cache.`
+    await reply($, late)
+    await reply($, slow)
+    expect(await titled($, late)).toBe('it is late')
+    expect(await titled($, slow)).toBe(`The build is slow ${'and slow '.repeat(7)}and slow…`)
   })
 })
 
@@ -978,6 +884,8 @@ describe('a prompt that does not go in', () => {
   function refusing(on: any) {
     const toasts: string[] = []
     const last = { text: '' }
+    const clock = mock.clock(on)
+    modelBeneath(on, { dealt: [1] })
     on('turn.complete', () => ({ text: last.text }))
     on('prompt.submit', () => ({ drop: 'no' }))
     on('ui.toast', (_$: unknown, e: any) => {
@@ -986,12 +894,28 @@ describe('a prompt that does not go in', () => {
     })
     return {
       toasts,
+      say: async ($: any, text: string) => {
+        await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+        await clock.advance(0)
+        await clock.settle?.()
+      },
       reply: async ($: any, text: string) => {
         last.text = text
         await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
       },
     }
   }
+
+  test('a pick held after a refusal can be taken back, with no other to wait for', async ($, on) => {
+    const { reply, toasts } = refusing(on)
+    await reply($, APPLES)
+    const ui = await message($, APPLES)
+    await ui.press({ key: 'choice-0-1' })
+    expect((await ui.find({ key: 'send' }))?.props.label).toBe('Send 1 of 1')
+    await ui.press({ key: 'choice-0-1' })
+    expect((await ui.find({ key: 'choice-0-1' }))?.props.label).toBe('Russet')
+    expect(toasts).toHaveLength(1)
+  })
 
   test('leaves the picks waiting and says so', async ($, on) => {
     const { reply, toasts } = refusing(on)
@@ -1012,26 +936,18 @@ describe('a prompt that does not go in', () => {
     expect(await isOpen($, FENCE)).toBe(true)
   })
 
-  test('leaves Explain to be pressed again', async ($, on) => {
-    const { reply } = refusing(on)
-    await reply($, APPLES)
-    const ui = await message($, APPLES)
-    await ui.press({ key: 'explain-0' })
-    expect(await ui.find({ key: 'explain-0' }) !== undefined).toBe(true)
-  })
-
   test('keeps the picks a typed message was to carry', async ($, on) => {
-    const { reply } = refusing(on)
+    const { reply, say } = refusing(on)
     await reply($, THREE)
     await (await message($, THREE)).press({ key: 'choice-0-1' })
-    await $.prompt.submit({ text: 'and the branch?', wait: false, origin: { kind: 'composer' } })
+    await say($, 'and the branch?')
     expect((await (await message($, THREE)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
   })
 
   test('closes nothing when a typed message is refused', async ($, on) => {
-    const { reply } = refusing(on)
+    const { reply, say } = refusing(on)
     await reply($, APPLES)
-    await $.prompt.submit({ text: 'braeburn', wait: false, origin: { kind: 'composer' } })
+    await say($, 'braeburn')
     expect(await isOpen($, APPLES)).toBe(true)
     await (await message($, APPLES)).press({ key: 'dismiss' })
     expect(await labels(await band($))).toEqual([])
@@ -1040,51 +956,55 @@ describe('a prompt that does not go in', () => {
 
 describe('reopening', () => {
   test('brings back what was already answered, and draws above the prompt', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, THREE)
     const ui = await message($, THREE)
     await ui.press({ key: 'choice-0-0' })
     await ui.press({ key: 'send' })
+    model.dealt = [1, 2]
     await say($, 'hold on')
     await (await band($)).press({ key: 'reopen' })
     const above = await band($)
-    expect(await labels(above)).toEqual(['Back', 'Next', 'Hide', 'main', 'release', 'Something else', 'Explain', 'Dismiss'])
+    expect(await labels(above)).toEqual(['Back', 'Next', 'Hide', 'Dismiss', 'main', 'release'])
   })
 
   test('from the box in the transcript does the same', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, THREE)
     const ui = await message($, THREE)
     await ui.press({ key: 'choice-0-0' })
     await ui.press({ key: 'send' })
+    model.dealt = [1, 2]
     await say($, 'hold on')
-    await (await message($, THREE)).press({ key: 'reopen' })
+    await reopenIn($, THREE)
     const above = await band($)
-    expect(await labels(above)).toEqual(['Back', 'Next', 'Hide', 'main', 'release', 'Something else', 'Explain', 'Dismiss'])
+    expect(await labels(above)).toEqual(['Back', 'Next', 'Hide', 'Dismiss', 'main', 'release'])
   })
 
   test('from the reply turns to what it opened, and unfolds', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, THREE)
     const ui = await message($, THREE)
     await ui.press({ key: 'choice-0-0' })
     await ui.press({ key: 'send' })
+    model.dealt = [1, 2]
     await say($, 'hold on')
-    await (await message($, FENCE)).press({ key: 'reopen' })
+    await reopenIn($, FENCE)
     await (await band($)).press({ key: 'fold' })
-    await (await message($, THREE, 'desktop')).press({ key: 'reopen' })
-    expect((await (await band($)).findAll({ type: 'Text' })).map((one: any) => one.text)).toContain('Which branch does it land on?')
+    await reopenIn($, THREE, 'desktop')
+    expect((await (await band($)).findAll({ type: 'Markdown' })).map((one: any) => one.text)).toContain('Which branch does it land on?')
   })
 
   test('two quick presses open one box', async ($, on) => {
     engine(on)
     const ui = await message($, APPLES)
     await Promise.allSettled([ui.press({ key: 'reopen' }), ui.press({ key: 'reopen' })])
+    expect(await labels(await band($))).toEqual(['Hide', 'Dismiss', 'Braeburn', 'Russet'])
     expect((await (await band($)).findAll({ type: 'Text' })).map((one: any) => one.text)).not.toContain('1 of 2')
   })
 
   test('keeps an ask that arrives as it is pressed', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     const race = { isOn: false }
     on('state.get', async (_$: unknown, e: any, next: any) => {
       if (race.isOn) {
@@ -1094,6 +1014,7 @@ describe('reopening', () => {
       return next(e)
     })
     await reply($, APPLES)
+    model.dealt = [1]
     await say($, 'catch me up')
     const ui = await band($)
     race.isOn = true
@@ -1110,8 +1031,9 @@ describe('replies the box cannot hold', () => {
   })
 
   test('a marker with nothing under it does not end the offer to reopen', async ($, on) => {
-    const { reply, say } = engine(on)
+    const { reply, say, model } = engine(on)
     await reply($, APPLES)
+    model.dealt = [1]
     await say($, 'catch me up')
     await reply($, '**Needs you**')
     expect(await labels(await band($))).toEqual(['Reopen', 'OK'])
@@ -1135,7 +1057,7 @@ describe('replies the box cannot hold', () => {
     await reply($, text)
     const ui = await message($, text)
     expect((await labels(ui)).filter((label: string) => label === 'Done')).toHaveLength(2)
-    expect((await ui.findAll({ type: 'Markdown' })).map((m: any) => m.text)).toEqual(['- Add this to compose.yaml:\n\n```yaml\n- one\n- two\n```', '- Restart it.'])
+    expect((await ui.findAll({ type: 'Markdown' })).map((m: any) => m.text)).toEqual(['Add this to compose.yaml:\n\n```yaml\n- one\n- two\n```', 'Restart it.'])
   })
 })
 
@@ -1144,6 +1066,9 @@ describe('while an answer waits to go in', () => {
   function holding(on: any) {
     const last = { text: '' }
     const held: Array<{ text: string; let: (result?: object) => void; fail: () => void }> = []
+    const model = { dealt: [] as number[] }
+    const clock = mock.clock(on)
+    modelBeneath(on, model)
     on('session.start', (_$: unknown, e: any) => ({ cwd: e.cwd }))
     on('turn.complete', () => ({ text: last.text }))
     on('ui.toast', () => ({ value: undefined }))
@@ -1154,6 +1079,12 @@ describe('while an answer waits to go in', () => {
     )
     return {
       held,
+      model,
+      /** Lets the model say what the message that has just gone in deals with. */
+      judged: async () => {
+        await clock.advance(0)
+        await clock.settle?.()
+      },
       waiting: async (count: number) => {
         for (let i = 0; i < 200 && held.length < count; i++) await new Promise(resolve => (globalThis as any).setTimeout(resolve, 1))
         expect(held).toHaveLength(count)
@@ -1230,31 +1161,6 @@ describe('while an answer waits to go in', () => {
     expect((await ui.find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
   })
 
-  test('Explain refused after the question was answered does not open it again', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    const asked = ui.press({ key: 'explain-0' })
-    await waiting(1)
-    await ui.press({ key: 'choice-0-1' })
-    const sent = ui.press({ key: 'send' })
-    await waiting(2)
-    held[1]?.let()
-    await sent
-    held[0]?.let(NO)
-    await asked
-    expect(await ui.find({ key: 'choice-0-1' })).toBe(undefined)
-  })
-
-  test('Explain does not go out with an answer to the same question', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    const text = `${APPLES}\n- Water the plants.`
-    await reply($, text)
-    const ui = await message($, text)
-    await Promise.allSettled([ui.press({ key: 'choice-0-0' }), ui.press({ key: 'explain-0' })])
-    expect(submitted).toEqual(['Which apples should I buy?\nBraeburn'])
-  })
-
   for (const isFolded of [false, true]) test(`nothing is drawn above the prompt for a box whose last answer is on its way${isFolded ? ', folded' : ''}`, async ($, on) => {
     const { held, waiting, reply } = holding(on)
     await reply($, APPLES)
@@ -1269,7 +1175,7 @@ describe('while an answer waits to go in', () => {
   })
 
   test('what a message closed can be reopened while another answer is on its way', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
+    const { held, waiting, reply, model, judged } = holding(on)
     await reply($, APPLES)
     await reply($, FENCE)
     const sent = (await message($, APPLES)).press({ key: 'choice-0-1' })
@@ -1277,14 +1183,16 @@ describe('while an answer waits to go in', () => {
     const typed = $.prompt.submit({ text: 'green', wait: false, origin: { kind: 'composer' } })
     await waiting(2)
     held[1]?.let()
+    model.dealt = [1]
     await typed
+    await judged()
     expect(await labels(await band($))).toEqual(['Reopen', 'OK'])
     held[0]?.let()
     await sent
   })
 
-  test('an answer that arrives settles its question in a box closed meanwhile', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
+  test('a box reopened while another of its answers is on its way is one box', async ($, on) => {
+    const { held, waiting, reply, model, judged } = holding(on)
     await reply($, THREE)
     const ui = await message($, THREE)
     await ui.press({ key: 'choice-0-1' })
@@ -1293,11 +1201,32 @@ describe('while an answer waits to go in', () => {
     const typed = $.prompt.submit({ text: 'hold on', wait: false, origin: { kind: 'composer' } })
     await waiting(2)
     held[1]?.let()
+    model.dealt = [1, 2]
     await typed
+    await judged()
+    await (await band($)).press({ key: 'reopen' })
+    held[0]?.let(NO)
+    await sent
+    expect(await labels(await message($, THREE))).toEqual(['Yes', '✓ No', 'main', 'release', 'Done', 'Send 1 of 3', 'Dismiss'])
+  })
+
+  test('an answer that arrives settles its question in a box closed meanwhile', async ($, on) => {
+    const { held, waiting, reply, model, judged } = holding(on)
+    await reply($, THREE)
+    const ui = await message($, THREE)
+    await ui.press({ key: 'choice-0-1' })
+    const sent = ui.press({ key: 'send' })
+    await waiting(1)
+    const typed = $.prompt.submit({ text: 'hold on', wait: false, origin: { kind: 'composer' } })
+    await waiting(2)
+    held[1]?.let()
+    model.dealt = [1, 2]
+    await typed
+    await judged()
     held[0]?.let()
     await sent
     await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-    await (await message($, THREE)).press({ key: 'reopen' })
+    await reopenIn($, THREE)
     const after = await message($, THREE)
     expect(await after.find({ key: 'choice-0-1' })).toBe(undefined)
     expect(await after.find({ key: 'choice-1-1' }) !== undefined).toBe(true)
@@ -1320,7 +1249,6 @@ describe('while an answer waits to go in', () => {
     const after = await message($, again)
     expect(await after.find({ key: 'choice-0-0' }) !== undefined).toBe(true)
     expect(await after.find({ key: 'choice-1-0' })).toBe(undefined)
-    expect(await after.find({ key: 'accept' })).toBe(undefined)
   })
 
   test('a question asked again while its answer waits opens in the new box alone if the answer is refused', async ($, on) => {
@@ -1337,38 +1265,20 @@ describe('while an answer waits to go in', () => {
   })
 
   test('a box with nothing left but an answer on its way offers no Reopen, and none is counted as closed', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
+    const { held, waiting, reply, model, judged } = holding(on)
     await reply($, APPLES)
     const typed = $.prompt.submit({ text: 'the red ones', wait: false, origin: { kind: 'composer' } })
     await waiting(1)
     const ui = await message($, APPLES)
     const sent = ui.press({ key: 'choice-0-1' })
     await waiting(2)
-    expect(await labels(ui)).toEqual([])
-    // The reply shows what was asked again, not a line that says nothing is left of it.
-    expect(await (await message($, APPLES, 'desktop')).find({ type: 'Markdown' }) !== undefined).toBe(true)
+    expect(await labels(ui)).toEqual(['Hide'])
     held[0]?.let()
+    model.dealt = [1]
     await typed
+    await judged()
     expect(await labels(await band($))).toEqual([])
     held[1]?.let()
-    await sent
-  })
-
-  test('an answer on its way as the session starts is open again in a closed ask too', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
-    await reply($, THREE)
-    const ui = await message($, THREE)
-    await ui.press({ key: 'choice-0-1' })
-    const sent = ui.press({ key: 'send' })
-    await waiting(1)
-    const typed = $.prompt.submit({ text: 'hold on', wait: false, origin: { kind: 'composer' } })
-    await waiting(2)
-    held[1]?.let()
-    await typed
-    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-    await (await message($, THREE)).press({ key: 'reopen' })
-    expect((await (await message($, THREE)).find({ key: 'choice-0-1' }))?.props.label).toBe('✓ No')
-    held[0]?.let()
     await sent
   })
 
@@ -1395,13 +1305,15 @@ describe('while an answer waits to go in', () => {
   })
 
   test('a typed message closes only the asks that were open when it was typed', async ($, on) => {
-    const { held, waiting, reply } = holding(on)
+    const { held, waiting, reply, model, judged } = holding(on)
     await reply($, APPLES)
     const typed = $.prompt.submit({ text: 'braeburn', wait: false, origin: { kind: 'composer' } })
     await waiting(1)
     await reply($, FENCE)
     held[0]?.let()
+    model.dealt = [1]
     await typed
+    await judged()
     expect(await isOpen($, APPLES)).toBe(false)
     expect(await isOpen($, FENCE)).toBe(true)
   })
@@ -1421,8 +1333,9 @@ describe('while an answer waits to go in', () => {
 })
 
 test('OK ends the offer to reopen', async ($, on) => {
-  const { reply, say } = engine(on)
+  const { reply, say, model } = engine(on)
   await reply($, APPLES)
+  model.dealt = [1]
   await say($, 'braeburn')
   await (await band($)).press({ key: 'forget' })
   expect(await labels(await band($))).toEqual([])
@@ -1437,14 +1350,14 @@ describe("the sidebar's waiting mark", () => {
     /** How many prompts had gone when each call came. */
     const sentBefore: number[] = []
     const kit = engine(on)
-    const clock = mock.clock(on)
+    const { clock } = kit
     on('mcp.call', async (_$: unknown, e: any) => {
       if (app.isSilent) await clock.sleep(60_000)
       sentBefore.push(kit.submitted.length)
       log.push(`${e.server} ${e.tool} ${JSON.stringify(e.args)}${app.isWorking ? ' refused' : ''}`)
       return { value: { content: [], isError: app.isWorking } }
     })
-    return { ...kit, app, clock, log, sentBefore }
+    return { ...kit, app, log, sentBefore }
   }
   const MARK = 'ccd_sidebar mark_completed {"session_id":"self"}'
 
@@ -1457,11 +1370,10 @@ describe("the sidebar's waiting mark", () => {
     expect(submitted).toHaveLength(1)
   })
 
-  test('stays while anything is still open: after Explain, and after part of a box', async ($, on) => {
-    const { reply, log, say } = desktop(on)
+  test('stays while anything is still open: after part of a box, and after a message about something else', async ($, on) => {
+    const { reply, log, say, model } = desktop(on)
     await reply($, THREE)
     const ui = await message($, THREE)
-    await ui.press({ key: 'explain-0' })
     await ui.press({ key: 'choice-0-0' })
     await ui.press({ key: 'send' })
     expect(log).toEqual([])
@@ -1470,9 +1382,11 @@ describe("the sidebar's waiting mark", () => {
     await ui.press({ key: 'done-2' })
     expect(log).toEqual([MARK])
     await reply($, APPLES)
-    // The app takes it off by itself for a typed message.
-    await say($, 'the red ones')
+    await say($, 'how is it going?')
     expect(log).toEqual([MARK])
+    model.dealt = [1]
+    await say($, 'the red ones')
+    expect(log).toEqual([MARK, MARK])
   })
 
   test('an app that never answers holds the answer up for a second at most', async ($, on) => {

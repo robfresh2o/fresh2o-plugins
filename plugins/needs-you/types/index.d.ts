@@ -7,13 +7,7 @@ export type Ask = {
   sending: number[]
   /** The choice pressed on each item that Claude does not have yet. */
   picks: Record<string, number>
-  /** The items Rob has asked to have explained, until the next reply. */
-  explaining: number[]
-  /** The items of older sections taken off the screen because the item `by` asks them again in other words. Oldest first. */
-  replaced?: Replaced[]
 }
-
-export type Replaced = { by: number; section: string; item: number }
 
 export type Asks = {
   /** Oldest first. */
@@ -23,10 +17,11 @@ export type Asks = {
   /** Whether the asks above the prompt are folded to one line. */
   isFolded: boolean
   /**
-   * The question he has turned to above the prompt, and whether he has asked for all of it. Without
-   * one, the first with no pick shows.
+   * The question he has turned to above the prompt. Without one, the first with no pick shows.
    */
-  at?: { section: string; item: number; isFull: boolean }
+  at?: { section: string; item: number }
+  /** The sections, by a short key, that are a line in the chat once settled: dismissed, asked again since, or folded by him. */
+  folded?: string[]
 }
 
 declare module 'claude-code' {

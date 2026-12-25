@@ -96,23 +96,29 @@ export function split(text: string): Split | null {
 
   let end = start
   let isFirst = true
-  while (end < lines.length) {
-    let next = end
-    while (next < lines.length && line(next).trim() === '') next++
-    if (next >= lines.length || BREAK.test(line(next))) break
-    if (!isFirst && !LIST_OR_INDENT.test(line(next))) break
-    // Take the paragraph, and any list item that runs on without a blank line. A fence opened in
-    // it runs to its close, or to the end of the reply if it never closes.
-    end = next
-    let open: string | undefined
-    while (end < lines.length && (open !== undefined || line(end).trim() !== '')) {
-      if (open === undefined && end > next && BREAK.test(line(end))) break
-      const marks = fenceOf(line(end))
-      if (open === undefined) open = marks
-      else if (marks === open) open = undefined
-      end++
+  for (;;) {
+    while (end < lines.length) {
+      let next = end
+      while (next < lines.length && line(next).trim() === '') next++
+      if (next >= lines.length || BREAK.test(line(next))) break
+      if (!isFirst && !LIST_OR_INDENT.test(line(next))) break
+      // Take the paragraph, and any list item that runs on without a blank line. A fence opened in
+      // it runs to its close, or to the end of the reply if it never closes.
+      end = next
+      let open: string | undefined
+      while (end < lines.length && (open !== undefined || line(end).trim() !== '')) {
+        if (open === undefined && end > next && BREAK.test(line(end))) break
+        const marks = fenceOf(line(end))
+        if (open === undefined) open = marks
+        else if (marks === open) open = undefined
+        end++
+      }
+      isFirst = false
     }
-    isFirst = false
+    // Past choices that had broken off, more bullets can follow.
+    const further = choicesEnd(lines, start, end)
+    if (further <= end) break
+    end = further
   }
 
   return {
@@ -123,10 +129,35 @@ export function split(text: string): Split | null {
 }
 
 /**
- * One thing the section asks of Rob. With choices it is a decision; without, it is a question to
- * answer in words when it ends in "?", and otherwise something for him to do.
+ * Where the choices end when the section broke off before them. Background written as ordinary
+ * paragraphs under a bullet, not indented, would otherwise fall out of the box and take the question
+ * with it. Only a list with a recommended choice counts, and only before a heading or a rule.
  */
-export type Item = { text: string; question: string; choices: Choice[]; note: string; kind: 'decision' | 'question' | 'action' }
+function choicesEnd(lines: string[], start: number, end: number): number {
+  // Only the last bullet can have broken off, since a bullet after it carries the section on.
+  const bullet = lines.slice(start, end).findLastIndex(line => TOP_BULLET.test(line))
+  if (lines.slice(start + Math.max(0, bullet), end).some(line => RECOMMENDED.test(line))) return end
+  let fence: string | undefined
+  for (let i = end; i < lines.length; i++) {
+    const line = lines[i] ?? ''
+    const marks = fenceOf(line)
+    if (fence === undefined && BREAK.test(line)) return end
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
+    if (fence !== undefined || !CHOICE.test(line) || !RECOMMENDED.test(line)) continue
+    let last = i
+    while (last + 1 < lines.length && CHOICE.test(lines[last + 1] ?? '')) last++
+    return last + 1
+  }
+  return end
+}
+
+/**
+ * One thing the section asks of Rob. With choices it is a decision; without, it is a question to
+ * answer in words when it ends in "?", and otherwise something for him to do. `body` is everything
+ * but the choices and the note, as Markdown at the margin, which is what the box draws.
+ */
+export type Item = { text: string; body: string; question: string; choices: Choice[]; note: string; kind: 'decision' | 'question' | 'action' }
 export type Choice = { number: string; label: string; answer: string; isRecommended: boolean }
 
 const TOP_BULLET = /^[-*+]\s+/
@@ -168,30 +199,56 @@ export function isNumbered(item: Item): boolean {
   return item.choices.some(choice => choice.label.length > LONGEST_LABEL)
 }
 
-/** Whether an item asks something. Steps can come under a question, which takes an answer in words as well as Done. */
-export function isAsking(item: Item): boolean {
-  return ENDS_QUESTION.test(item.question)
+const indentOf = (line: string) => (/^\s*/.exec(line)?.[0] ?? '').length
+
+/** Lines of a bullet as Markdown of their own: without the bullet, or the indent that ties them to it. */
+function bodyOf(block: string[]): string {
+  const [first = '', ...rest] = block
+  const indents = rest.filter(line => line.trim() !== '').map(indentOf)
+  const indent = TOP_BULLET.test(first) ? Math.min(2, ...indents) : 0
+  return [first.replace(TOP_BULLET, ''), ...rest.map(line => line.slice(Math.min(indent, indentOf(line))))].join('\n').trim()
 }
 
-const indentOf = (line: string) => (/^\s*/.exec(line)?.[0] ?? '').length
+/**
+ * Where the choices start: the last numbered list of the block, since the background can hold a list of
+ * its own. -1 when there is none. A list nested under a numbered line is that line's, so the outer one counts.
+ */
+function choicesAt(block: string[]): number {
+  let at = -1
+  let fence: string | undefined
+  block.forEach((line, i) => {
+    const marks = fenceOf(line)
+    const isInside = fence !== undefined
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
+    if (isInside || marks !== undefined || !CHOICE.test(line)) return
+    const isFirstOfList = CHOICE.exec(line)?.[1] === '1'
+    if (at === -1 || (isFirstOfList && indentOf(line) <= indentOf(block[at] ?? ''))) at = i
+  })
+  return at
+}
 
 /** What a block of the section is when it is not a decision, as it was written. */
 function plainItem(block: string[]): Item {
   const text = block.join('\n').trim()
   const lead = text.replace(TOP_BULLET, '').split(/\n\s*\n|\n\s*(?:[-*+]|\d+[.)])\s/)[0] ?? ''
   const question = lead.replace(/\s+/g, ' ').trim()
-  return { text, question, choices: [], note: '', kind: /\?[*_`)"']*$/.test(question) ? 'question' : 'action' }
+  const body = bodyOf(block)
+  // The question can open the item, or come at the end of it under a title and some background.
+  const last = blocksOf(body).pop() ?? ''
+  const isAsking = [question, LIST_OR_INDENT.test(last) || last.startsWith('|') ? '' : last].some(part => /\?[*_`)"']*$/.test(part.trimEnd()))
+  return { text, body, question, choices: [], note: '', kind: isAsking ? 'question' : 'action' }
 }
 
 /**
  * One bullet, or a section with no bullets, as an item. It is a decision when it asks a direct
- * question with a numbered list of two or more one-line choices under it, and optionally a note
+ * question with a numbered list of one-line choices under it, and optionally a note
  * under those. Rob's CLAUDE.md writes decisions that way, with `(recommended)` after the
  * recommended choice.
  */
 function itemOf(block: string[]): Item {
   const plain = plainItem(block)
-  const firstChoice = block.findIndex(line => CHOICE.test(line))
+  const firstChoice = choicesAt(block)
   if (firstChoice < 1) return plain
   // Choices are the numbered lines at the first choice's indent, with only blank lines between
   // them. A choice with lines of its own under it is more than a button can carry, so the bullet
@@ -201,8 +258,12 @@ function itemOf(block: string[]): Item {
   const indent = indentOf(block[firstChoice] ?? '')
   const isChoice = (line: string) => CHOICE.test(line) && indentOf(line) === indent
   let lastChoice = firstChoice
+  let fence: string | undefined
   block.forEach((line, i) => {
-    if (isChoice(line)) lastChoice = i
+    const marks = fenceOf(line)
+    if (fence === undefined && marks === undefined && isChoice(line)) lastChoice = i
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
   })
   const list = block.slice(firstChoice, lastChoice + 1)
   if (list.some(line => line.trim() !== '' && !isChoice(line))) return plain
@@ -232,12 +293,14 @@ function itemOf(block: string[]): Item {
       isRecommended: RECOMMENDED.test(line),
     }
   })
-  if (choices.length < 2) return plain
+  // One choice is enough when it is the recommended one: the other answer is whatever Rob types.
+  if (choices.length < 2 && !choices.some(choice => choice.isRecommended)) return plain
   // A list at the margin is not tied to the question by its indent, and may be what the question
   // is about. A recommendation says it is a list of choices.
   if (indent === 0 && (ABOUT_EACH.test(question) || !choices.some(choice => choice.isRecommended))) return plain
   return {
     text: plain.text,
+    body: bodyOf(block.slice(0, firstChoice)),
     question,
     choices,
     note: note.map(line => line.slice(Math.min(indent, indentOf(line)))).join('\n').trim(),
@@ -289,95 +352,80 @@ export function isSame(a: Item, b: Item): boolean {
   return wordingOf(a) === wordingOf(b)
 }
 
-/** A question longer than this is cut to the sentences that ask, where there is room for one only. */
-const LONGEST_QUESTION = 240
-
 /** Text on one line without its markup: bold, backticks and a link's address go. */
 function plainly(text: string): string {
   const bare = text.replace(/`([^`]*)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)]*\)/g, (_, code, bold, link) => code ?? plainly(bold ?? link))
   return bare.replace(/\s+/g, ' ').trim()
 }
 
-/**
- * An item in a few plain words, for where there is little room: no markup, no code block, and where a
- * question comes with a lot of context, how it opens and then the sentences that ask it. The opening says
- * what it is about, without which "Which should it say?" means nothing. It gives way to the question where
- * there are only so many lines of so many columns.
- */
-export function briefly(item: Item, columns = Infinity, lines = 1): string {
-  const text = plainly(item.question.replace(/\s*(`{3,}|~{3,}).*$/, ''))
-  const isFitting = (one: string) => one.length <= LONGEST_QUESTION && linesOf(one, columns) <= lines
-  if (isFitting(text)) return text
-  const sentences = text.split(/(?<=[.!?]["')]*)\s+/)
-  const first = sentences.findIndex(sentence => ENDS_QUESTION.test(sentence))
-  if (first === -1) return text
-  const asking = sentences.filter(sentence => ENDS_QUESTION.test(sentence)).join(' ')
-  // As many of the sentences ahead of it as fit, or as many words of the first.
-  const context = sentences.slice(0, first)
-  const words = (context[0] ?? '').split(' ')
-  const openings = [...context.map((_, i) => context.slice(0, context.length - i)), ...words.slice(1).map((_, i) => words.slice(0, words.length - 1 - i))]
-  const opening = openings.map(parts => `${parts.join(' ')} … ${asking}`).find(isFitting)
-  return opening ?? asking
+/** The longest title, where one is made from a sentence. */
+const LONGEST_TITLE = 90
+
+/** The paragraph an item opens with, up to a blank line or to a list, code or a table right under it. */
+function leadOf(body: string): string {
+  const lines = body.split('\n')
+  const end = lines.findIndex((line, i) => i > 0 && (line.trim() === '' || LIST_OR_INDENT.test(line) || /^\s*\|/.test(line)))
+  return (end === -1 ? lines : lines.slice(0, end)).join('\n')
+}
+
+/** What an item is about, for the one line the chat keeps: its bold opening, or as much of its first sentence as fits. */
+export function titleOf(item: Item): string {
+  const body = item.body.replace(STILL_OPEN, '')
+  const bold = /^(\*\*|__)(.+?)\1/s.exec(body)?.[2]
+  const first = plainly(bold ?? leadOf(body)).split(/(?<=[.!?]["')]*)\s+/)[0] ?? ''
+  const title = first.replace(/[.:]$/, '')
+  return title.length <= LONGEST_TITLE ? title : `${title.slice(0, LONGEST_TITLE).replace(/\s+\S*$/, '')}…`
 }
 
 /**
- * The lines of a list under an item that isn't a decision, such as the steps of something to do, in plain
- * words. A step wrapped onto another line is one, and what is nested under it is left out.
+ * An item in a line or two, for the message that answers it: its title, then the sentence that asks.
+ * Claude wrote the rest and has it already, and in full it fills the chat.
  */
-export function listIn(item: Item): string[] {
-  if (item.kind === 'decision' || /^\s*(`{3,}|~{3,})/m.test(item.text)) return []
-  const isListed = (line: string) => /^\s*([-*+]|\d+[.)])\s/.test(line)
-  const lines = item.text.split('\n').slice(1)
-  const indent = Math.min(...lines.filter(isListed).map(indentOf))
-  const list: string[] = []
-  let isRunningOn = false
-  for (const line of lines) {
-    if (isListed(line)) {
-      isRunningOn = indentOf(line) === indent
-      if (isRunningOn) list.push(line.trim().replace(TOP_BULLET, '• '))
-    } else if (line.trim() === '') isRunningOn = false
-    else if (isRunningOn) list.push(`${list.pop()} ${line.trim()}`)
-  }
-  return list.map(plainly)
-}
-
-/** A choice on a line of its own, where long choices are listed beside numbered buttons. */
-export function choiceLine(choice: Choice): string {
-  return `${choice.number}. ${choice.label}${choice.isRecommended ? ' (recommended)' : ''}`
-}
-
-/** How many lines the text takes, broken between words. */
-function linesOf(text: string, columns: number): number {
-  let lines = 1
-  let used = 0
-  for (const word of text.split(' ')) {
-    if (used > 0 && used + 1 + word.length > columns) {
-      lines++
-      used = 0
-    }
-    used += (used > 0 ? 1 : 0) + word.length
-    lines += Math.ceil(used / columns) - 1
-    used = used > columns ? used % columns || columns : used
-  }
-  return lines
+export function askOf(item: Item): string {
+  const title = titleOf(item)
+  // By the paragraph, so that a table or a list ahead of the question is not taken for part of its sentence.
+  const sentences = item.body.split(/\n\s*\n/).flatMap(part => plainly(part.replace(STILL_OPEN, '')).split(/(?<=[.!?]["')]*)\s+/))
+  const asking = sentences.filter(sentence => ENDS_QUESTION.test(sentence)).pop()
+  if (asking === undefined || asking === title) return title
+  return /[?!…]$/.test(title) ? `${title} ${asking}` : `${title}. ${asking}`
 }
 
 /**
- * Whether `briefly`, on `lines` lines and with a line to each choice, leaves some of the item out: its
- * section's lead-in, a link's address and a note count too.
+ * What the box draws of an item above its buttons: all of it, with the choices listed when their buttons
+ * carry numbers. `heading` is a title on a line of its own, which has a place of its own in the box.
  */
-export function isCut(intro: string, item: Item, columns: number, lines: number): boolean {
-  const whole = item.kind === 'decision' ? item.question : item.text.replace(TOP_BULLET, '')
-  const brief = briefly(item, columns, lines)
-  const isChoiceCut = isNumbered(item) && item.choices.some(choice => choiceLine(choice).length > columns)
-  const hasLink = /\]\([^)]*\)/.test([whole, ...item.choices.map(choice => choice.answer)].join(' '))
-  return intro !== '' || brief !== plainly(whole) || hasLink || linesOf(brief, columns) > lines || item.note !== '' || isChoiceCut
-}
-
-/** An item as Markdown, whole but for its note. */
-export function wholly(item: Item): string {
-  if (item.kind !== 'decision') return item.text
+export function drawnOf(item: Item): { heading: string; text: string } {
   const isListed = isNumbered(item) || item.choices.some(choice => /\]\([^)]*\)/.test(choice.answer))
-  const choices = isListed ? item.choices.map(choice => `\n  ${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`) : []
-  return `- ${item.question}${choices.join('')}`
+  const choices = isListed ? item.choices.map(choice => `${choice.number}. ${choice.answer}${choice.isRecommended ? ' (recommended)' : ''}`).join('\n') : ''
+  const [first = '', ...rest] = item.body.split(/\n[ \t]*\n/)
+  const heading = /^(\*\*|__)([^\n]+)\1$/.exec(first.trim())?.[2] ?? ''
+  const isHeading = heading !== '' && !heading.includes('**') && !/\]\(/.test(heading)
+  const body = isHeading ? rest.join('\n\n').trim() : item.body
+  return { heading: isHeading ? plainly(heading) : '', text: [body, choices, item.note].filter(part => part !== '').join('\n\n') }
+}
+
+/**
+ * Markdown cut into its paragraphs, lists and blocks, so that the box sets the space between them. The app
+ * leaves about a line after a list, and the box has room for few. Code stays whole, and so does what is
+ * indented under a list.
+ */
+export function blocksOf(text: string): string[] {
+  const blocks: string[] = []
+  let fence: string | undefined
+  let isNew = true
+  for (const line of text.split('\n')) {
+    const isBlank = fence === undefined && line.trim() === ''
+    if (isBlank) {
+      isNew = true
+      continue
+    }
+    const last = blocks.length - 1
+    if (isNew && (last < 0 || !/^\s/.test(line))) blocks.push(line)
+    else blocks[last] = `${blocks[last]}${isNew ? '\n\n' : '\n'}${line}`
+    isNew = false
+    const marks = fenceOf(line)
+    if (fence === undefined) fence = marks
+    else if (marks === fence) fence = undefined
+  }
+  return blocks
 }
