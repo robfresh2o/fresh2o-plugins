@@ -69,12 +69,12 @@ export function repeatsIn(answer: string, earlier: number, fresh: number): Array
  */
 export const DEALT_JUDGE = `An assistant working for one person has asked them for things: decisions, answers, or something they must do. Each request stays on their screen until they deal with it. You are given the requests on the screen (REQUESTS, numbered) and what the person has just typed (MESSAGE). Find each request the message deals with.
 
-A request is dealt with when the message answers it, picks or changes one of its choices, says it is done, refuses it, or says to drop it. A plain "yes", "done" or "go ahead" deals with the request when there is only one.
+A request is dealt with when the message answers it, picks or changes one of its choices, says it is done, refuses it, or says to drop it. A plain "yes", "done" or "go ahead" deals with the request marked as in front of them, or with the only one.
 
 It is not dealt with when the message:
 - asks a question about it, or says it isn't clear
 - is about something else, or asks how things are going
-- could be meant for one of several requests and doesn't say which
+- could be meant for one of several requests, and neither says which nor fits the one in front of them
 
 A request wrongly taken off the screen is lost, while one left on costs a click. If you are not sure, leave it out.
 
@@ -89,8 +89,10 @@ export const DEALT = {
   additionalProperties: false,
 }
 
-export function dealtPrompt(requests: string[], message: string): string {
-  return `<requests>\n${listed(requests)}\n</requests>\n\n<message>\n${message}\n</message>`
+/** `inFront` is the place of the request he had before him as he typed, or -1. */
+export function dealtPrompt(requests: string[], message: string, inFront: number): string {
+  const front = inFront < 0 ? '' : `\n\nRequest ${inFront + 1} was the one in front of them.`
+  return `<requests>\n${listed(requests)}\n</requests>${front}\n\n<message>\n${message}\n</message>`
 }
 
 /** The places of the requests the model named, or none if its answer is not what was asked for. */

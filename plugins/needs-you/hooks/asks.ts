@@ -49,15 +49,6 @@ export function decisionsIn(ask: Ask): number[] {
   return openItems(ask).filter(place => items[place]?.kind === 'decision')
 }
 
-/** An answer to each decision: his own pick where he has made one, and the recommended choice for the rest, or -1. */
-export function recommendedIn(ask: Ask): Answer[] {
-  const { items } = readSection(ask.section)
-  return decisionsIn(ask).map(item => ({
-    item,
-    choice: ask.picks[String(item)] ?? items[item]?.choices.findIndex(choice => choice.isRecommended) ?? -1,
-  }))
-}
-
 /**
  * The asks with these items of one moved on: `sending` as an answer leaves, then `done` once Claude
  * has it, or `open` if it was refused, with the pick still made. Each move touches only its own
@@ -100,12 +91,11 @@ export function withAsk(asks: Asks, section: string): Asks {
     done: [],
     sending: [...new Set(waiting.map(({ place }) => place))],
     picks: Object.fromEntries(waiting.flatMap(({ place, choice }) => (choice === undefined ? [] : [[String(place), choice]]))),
-    explaining: [],
   }
   // What he has turned to stays, since he may be reading it above the prompt as the reply lands.
   return {
     ...older,
-    open: [...older.open.map(one => ({ ...one, explaining: [] })), ask].slice(-MOST_OPEN),
+    open: [...older.open, ask].slice(-MOST_OPEN),
     closed: [],
     isFolded: false,
   }
@@ -167,7 +157,7 @@ export function withRepeats(asks: Asks, section: string, repeats: Repeat[], isRo
  * the plugin has just loaded, or the engine has put back a value kept with the conversation.
  */
 export function atRest(asks: Asks): Asks {
-  const rested = (ask: Ask): Ask => ({ ...ask, sending: [], explaining: [] })
+  const rested = (ask: Ask): Ask => ({ ...ask, sending: [] })
   return { ...asks, open: asks.open.map(rested), closed: asks.closed.map(rested) }
 }
 
@@ -181,6 +171,13 @@ export function answersFor(section: string, answers: Answer[]): string {
       return [`${askOf(item)}\n${item.kind === 'decision' ? (item.choices[choice]?.answer ?? '') : 'Done'}`]
     })
     .join('\n\n')
+}
+
+/** The item in front of Rob above the prompt: the one he has turned to, or the first without a pick, or the first. */
+export function showing(asks: Asks): Asks['at'] {
+  const places = asks.open.flatMap(ask => openItems(ask).map(item => ({ section: ask.section, item, isPicked: ask.picks[String(item)] !== undefined })))
+  const front = places.find(({ section, item }) => section === asks.at?.section && item === asks.at.item) ?? places.find(({ isPicked }) => !isPicked) ?? places[0]
+  return front && { section: front.section, item: front.item }
 }
 
 /** The items of one ask that a message settles. */
@@ -201,7 +198,7 @@ export function closeItems(asks: Asks, dealt: Settled[]): Asks {
     const ask = asks.open.find(one => one.section === section)
     const left = ask === undefined ? [] : items.filter(item => isOpen(ask, item))
     if (ask === undefined || left.length === 0) return []
-    return [{ section, done: readSection(section).items.flatMap((_, i) => (left.includes(i) ? [] : [i])), sending: [], picks: {}, explaining: [] }]
+    return [{ section, done: readSection(section).items.flatMap((_, i) => (left.includes(i) ? [] : [i])), sending: [], picks: {} }]
   })
   const open = closed.reduce((now, ask) => move(now, ask.section, openItems(ask), 'done'), asks)
   return { ...open, closed: [...asks.closed, ...closed] }

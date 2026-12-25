@@ -7,8 +7,6 @@ export type Ask = {
   sending: number[]
   /** The choice pressed on each item that Claude does not have yet. */
   picks: Record<string, number>
-  /** The items Rob has written back about without settling them, until the next reply. */
-  explaining: number[]
 }
 
 export type Asks = {

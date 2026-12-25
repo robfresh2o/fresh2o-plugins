@@ -7,9 +7,9 @@
  * timeline while the ask is open and standing still after.
  *
  * Each thing in the section is one item, answered on its own: a decision has a button per choice, an
- * action has Done, and every item has a field to type in, for another answer or a question. The answer to
- * the only decision open goes at once. Where several are open the picks collect, and send together,
- * some now and the rest later, or along with a message Rob types.
+ * action has Done. Any other answer, or a question, Rob types in the prompt box, and Claude is told which
+ * item was showing. Where several decisions are open the picks collect, and go together with the last of
+ * them, sooner if he sends some, or along with a message he types.
  *
  * The box above the prompt holds all of an item, since Rob often comes back to it long after the chat has
  * moved on. The chat keeps a line in its place, with the item's title. An ask stays until Rob has dealt
@@ -24,7 +24,7 @@
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Ask, Asks } from '../types'
-import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeItems, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, recommendedIn, reopened, turnTo, waitingIn, withAsk, withMessage, withRepeats } from './asks'
+import { MARKDOWN_LIMIT, NONE, answersFor, atRest, closeItems, decisionsIn, earlierThan, freshIn, isOpen, live, move, openItems, picksIn, reopened, showing, turnTo, waitingIn, withAsk, withMessage, withRepeats } from './asks'
 import type { Answer, Waiting } from './asks'
 import { DEALT, DEALT_JUDGE, JUDGE, JUDGE_MODEL, REPEATS, dealtIn, dealtPrompt, judgePrompt, repeatsIn } from './repeats'
 import { CLOSER, askOf, blocksOf, drawnOf, isNumbered, readSection, split, titleOf, withoutCloser } from './section'
@@ -58,10 +58,10 @@ Write one bullet for each thing, with everything under it indented by two spaces
 
 - Aim for 40 to 90 words before the choices, in at most four short paragraphs or lists. The box shows about eight lines, and the user has to scroll for the rest.
 - Never point outside it: no "above", "below", "my last message" or "as discussed". Explain or leave out any name or number the user may not remember.
-- Each choice is an answer you can act on with no further word from the user. The box always has a field for typing something else, so never write a choice such as "Something else", "Not quite" or "Change it, and I'll tell you how". One choice is fine.
+- Each choice is an answer you can act on with no further word from the user. The user can always type something else in the prompt box, so never write a choice such as "Something else", "Not quite" or "Change it, and I'll tell you how". One choice is fine.
 - For something the user must do, give the steps and any command in full, under a line that doesn't end in "?".
 - An open question is still on the user's screen, so don't put it again, and don't write "Still open". A reply after background work leaves the section out unless it has something new to ask.
-- Put a question again only when the question itself has changed, or when the user asked about it or misunderstood it. Then write the whole of it afresh, with what they asked worked in.
+- When the user asks about an open question, answer them in the reply. Put the question again only if it has changed, or if it needs what you just explained to make sense. Then write the whole of it afresh.
 
 When a reply has the section, or an earlier question is still unanswered, make the reply's very last line exactly this, on a line of its own:
 
@@ -283,10 +283,10 @@ async function settleRepeats($: EngineInterface, section: string, isRobs: boolea
  * about one leaves it open. So does no answer from the model: a box left on costs a press, and one lost
  * may never be asked again.
  */
-async function settleDealt($: EngineInterface, message: string, waiting: Waiting[]): Promise<void> {
+async function settleDealt($: EngineInterface, message: string, waiting: Waiting[], inFront: Asks['at']): Promise<void> {
   if (waiting.length === 0) return
   try {
-    const answer = await $.model.complete({ model: JUDGE_MODEL, system: DEALT_JUDGE, prompt: dealtPrompt(waiting.map(({ text }) => text), message), schema: DEALT, timeoutMs: JUDGE_MS })
+    const answer = await $.model.complete({ model: JUDGE_MODEL, system: DEALT_JUDGE, prompt: dealtPrompt(waiting.map(({ text }) => text), message, waiting.findIndex(one => one.section === inFront?.section && one.item === inFront.item)), schema: DEALT, timeoutMs: JUDGE_MS })
     if (!answer.isAnswered) return
     const dealt = dealtIn(answer.text, waiting.length).flatMap(place => waiting[place] ?? [])
     if (dealt.length === 0) return
@@ -297,25 +297,15 @@ async function settleDealt($: EngineInterface, message: string, waiting: Waiting
   }
 }
 
-/** Sends what Rob typed in an item's field, with what it is about. The model says whether that settles the item. */
-async function reply($: EngineInterface, section: string, place: number, typed: string): Promise<void> {
-  const words = typed.trim()
-  if (words === '') return
-  const mark = (asks: Asks, isWaiting: boolean): Asks => ({
-    ...asks,
-    open: asks.open.map(ask =>
-      ask.section === section ? { ...ask, explaining: [...ask.explaining.filter(item => item !== place), ...(isWaiting ? [place] : [])] } : ask,
-    ),
-  })
-  const isTaken = await changeAsks($, asks => {
-    const ask = asks.open.find(ask => ask.section === section)
-    return ask === undefined || !isOpen(ask, place) || ask.explaining.includes(place) ? null : mark(asks, true)
-  })
-  const item = readSection(section).items[place]
-  if (!isTaken || item === undefined) return
-  if (!(await submit($, `${askOf(item)}\n\n${words}`))) return void (await changeAsks($, asks => mark(asks, false)))
-  const waiting = (await readAsks($)).open.filter(ask => ask.section === section).flatMap(waitingIn).filter(one => one.item === place)
-  await settleDealt($, words, waiting)
+/**
+ * What Claude is told beside a message Rob types while something waits: the item he had in front of him,
+ * so that "yes, but later" or "why?" has something to be about. Nothing while the box is folded.
+ */
+function noteOf(asks: Asks): string | null {
+  const place = asks.isFolded ? undefined : showing(asks)
+  const item = place && readSection(place.section).items[place.item]
+  if (item === undefined) return null
+  return `When the user sent this, the needs-you box above the prompt was showing this, still waiting for them: "${askOf(item)}". The message may be about that or about something else. If it asks about it, answer, and leave it out of the Needs you section unless the question itself has to change.`
 }
 
 /** Presses a choice, or takes the press back. `onward` is the question to turn to after a press above the prompt. */
@@ -346,8 +336,7 @@ export const register: Register = on => {
     const found = split(withoutCloser(result.text))
     await changeAsks($, asks => {
       if (found !== null && found.section !== '' && found.section.length <= MARKDOWN_LIMIT) return withAsk(asks, found.section)
-      if (asks.open.length === 0) return null
-      return { ...asks, open: asks.open.map(ask => ({ ...ask, explaining: [] })) }
+      return null
     })
     if (dot.isOwed) {
       dot.isOwed = false
@@ -378,8 +367,12 @@ export const register: Register = on => {
     if (e.command !== undefined || !isRobs) return next(e)
     let sent = withMessage(NONE, e.text)
     let waiting: Waiting[] = []
+    let note: string | null = null
+    let inFront: Asks['at']
     await changeAsks($, asks => {
       sent = withMessage(asks, e.text)
+      note = noteOf(asks)
+      inFront = asks.isFolded ? undefined : showing(asks)
       waiting = asks.open.flatMap(waitingIn).filter(({ section, item }) => !sent.settles.some(one => one.section === section && one.items.includes(item)))
       if (asks.open.length + asks.closed.length === 0) return null
       return sent.settles.reduce<Asks>((now, { section, items }) => move(now, section, items, 'sending'), { ...asks, closed: [] })
@@ -387,9 +380,9 @@ export const register: Register = on => {
     const settle = (to: 'done' | 'open') =>
       changeAsks($, asks => (sent.settles.length === 0 ? null : sent.settles.reduce((now, { section, items }) => move(now, section, items, to), asks)))
     try {
-      const result = await next(sent.text === e.text ? e : { ...e, text: sent.text })
+      const result = await next({ ...e, text: sent.text, ...(note === null ? {} : { context: [...(e.context ?? []), note] }) })
       await settle(result.drop === undefined ? 'done' : 'open')
-      if (result.drop === undefined && waiting.length > 0) $.clock.after(0, () => void settleDealt($, e.text, waiting))
+      if (result.drop === undefined && waiting.length > 0) $.clock.after(0, () => void settleDealt($, e.text, waiting, inFront))
       return result
     } catch (error) {
       await settle('open')
@@ -431,9 +424,8 @@ export const register: Register = on => {
     // One question at a time, and all of it. The desktop app shows about fifteen lines before it scrolls
     // (`max-h-[min(15lh+48px,50vh)]`, app of December 2026), so `RULES` asks for questions that fit.
     const places = open.flatMap(ask => openItems(ask).map(item => ({ ask, item })))
-    const turned = places.findIndex(({ ask, item }) => ask.section === asks.at?.section && item === asks.at.item)
-    const unpicked = places.findIndex(({ ask, item }) => ask.picks[String(item)] === undefined)
-    const index = turned >= 0 ? turned : Math.max(0, unpicked)
+    const front = showing(asks)
+    const index = Math.max(0, places.findIndex(({ ask, item }) => ask.section === front?.section && item === front.item))
     const shown = places[index]
     const item = shown === undefined ? undefined : readSection(shown.ask.section).items[shown.item]
     if (shown === undefined || item === undefined) return next(e)
@@ -538,18 +530,23 @@ function figure($: EngineInterface, e: RenderInput, isHopping: boolean) {
  * the bottom, so the 8 px of `xs` leaves two rows touching.
  */
 function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask: Ask) => string, onward?: () => Asks['at']) {
-  const { Box, Text, Button, Input } = $.ui.resolve(e)
+  const { Box, Button } = $.ui.resolve(e)
   const sections = asks.map(ask => ask.section)
   const picked = asks.flatMap(picksIn)
   const decisions = asks.flatMap(ask => decisionsIn(ask).map(item => ({ ask, item })))
   const openCount = asks.flatMap(openItems).length
   const footerKeys = asks.length === 1 && asks[0] ? keysOf(asks[0]) : 'all-'
 
-  // The last decision answers at once. While others wait, a press is a pick, so that Rob is not
+  // The last decision left sends every pick with it. Until then a press is a pick, so that Rob is not
   // sending a message per question.
   const press = (ask: Ask, place: number, choice: number) => {
-    const isAlone = picked.length === 0 && decisions.every(one => one.ask === ask && one.item === place)
-    return isAlone ? send($, [ask.section], () => [{ item: place, choice }]) : pick($, ask.section, place, choice, onward)
+    const isThis = (one: { ask: Ask; item: number }) => one.ask.section === ask.section && one.item === place
+    const isLast = ask.picks[String(place)] === undefined && decisions.every(one => isThis(one) || one.ask.picks[String(one.item)] !== undefined)
+    if (!isLast) return pick($, ask.section, place, choice, onward)
+    return send($, sections, now => {
+      const others = picksIn(now).filter(({ item }) => now.section !== ask.section || item !== place)
+      return now.section === ask.section ? [...others, { item: place, choice }].sort((a, b) => a.item - b.item) : others
+    })
   }
 
   const answers = (ask: Ask, item: Item, place: number) => {
@@ -557,10 +554,9 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
     const numbered = isNumbered(item)
     const held = ask.picks[String(place)]
     const keys = keysOf(ask)
-    const isWaiting = ask.explaining.includes(place)
+    if (item.kind === 'question') return null
     return (
-      // The field shares the row with the buttons where there is room, and takes a row of its own where not.
-      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="flex-start">
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md">
         {item.choices.map((choice, c) => {
           const face = numbered ? choice.number : choice.label
           return (
@@ -573,49 +569,18 @@ function controls($: EngineInterface, e: RenderInput, asks: Ask[], keysOf: (ask:
           )
         })}
         {item.kind === 'action' ? <Button key={`${keys}done-${place}`} label={held === undefined ? 'Done' : '✓ Done'} onPress={() => press(ask, place, 0)} /> : null}
-        {isWaiting ? (
-          <Text dimColor>Sent. Claude's reply comes in the chat, and this stays until it is settled.</Text>
-        ) : (
-          <Box flexDirection="column" flexGrow={1} minWidth={FIELD_COLUMNS}>
-            <Input key={`${keys}reply-${place}`} rows={2} placeholder={PLACEHOLDER[item.kind]} submitLabel="Send" onSubmit={typed => void reply($, ask.section, place, typed)} />
-          </Box>
-        )}
       </Box>
     )
   }
 
-  const canAccept = decisions.length > 1 && asks.flatMap(recommendedIn).every(({ choice }) => choice >= 0) && picked.length < decisions.length
   const footer = () =>
-    picked.length === 0 && !canAccept ? null : (
-      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap="md" alignItems="center">
-        {picked.length > 0 ? (
-          <Button
-            key={`${footerKeys}send`}
-            label={decisions.every(({ ask, item }) => ask.picks[String(item)] !== undefined) ? 'Send answers' : `Send ${picked.length} of ${openCount}`}
-            variant="primary"
-            onPress={() => send($, sections, picksIn)}
-          />
-        ) : null}
-        {canAccept ? (
-          <Button key={`${footerKeys}accept`} label={picked.length > 0 ? 'Send, with recommended for the rest' : `Accept all ${decisions.length} recommended`} onPress={() => send($, sections, recommendedIn)} />
-        ) : null}
+    picked.length === 0 ? null : (
+      <Box flexDirection="row">
+        <Button key={`${footerKeys}send`} label={`Send ${picked.length} of ${openCount}`} variant="primary" onPress={() => send($, sections, picksIn)} />
       </Box>
     )
 
   return { answers, footer }
-}
-
-/**
- * The least width of the field. It has two rows because the desktop app draws a field of one row about
- * twenty characters wide whatever room it has, and stretches a taller one (app of December 2026).
- */
-const FIELD_COLUMNS = 40
-
-/** What the field under an item says it is for. */
-const PLACEHOLDER: Record<Item['kind'], string> = {
-  decision: 'Or type a different answer, or ask a question',
-  question: 'Type your answer, or ask a question',
-  action: 'Stuck? Ask about it here',
 }
 
 /**
@@ -646,7 +611,7 @@ function box($: EngineInterface, e: RenderInput, asks: Asks, section: string) {
       changeAsks($, asks => {
         if (asks.open.some(one => one.section === section)) return null
         const shut = asks.closed.find(one => one.section === section)
-        const fresh = { section, done: [], sending: [], picks: {}, explaining: [] }
+        const fresh = { section, done: [], sending: [], picks: {} }
         const back = shut ?? fresh
         const again = { ...asks, open: [...asks.open, back], closed: asks.closed.filter(one => one !== shut), isFolded: false }
         return turnTo(withShown(again, section, false), { section, item: openItems(back)[0] ?? 0 })

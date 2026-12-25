@@ -32,6 +32,7 @@ const LOOSE = '**Needs you**\n\n- **Which milestone?**\n\nThere are two of them,
 function engine(on: any) {
   const last = { text: '' }
   const submitted: string[] = []
+  const notes: any[] = []
   const asked: any[] = []
   /** What the model says next, or a refusal to be asked at all. */
   const judge: { says: string; once?: string; isBlocked?: boolean; fails?: boolean; before?: () => Promise<unknown> } = { says: NONE }
@@ -42,6 +43,7 @@ function engine(on: any) {
   on('prompt.submit', async (_$: unknown, e: any) => {
     await hold.until
     submitted.push(e.text)
+    notes.push(e.context)
     return e
   })
   on('model.complete', async (_$: unknown, e: any) => {
@@ -60,6 +62,7 @@ function engine(on: any) {
     judge,
     asked,
     submitted,
+    notes,
     reply: async ($: any, text: string) => {
       last.text = text
       await $.turn.complete({ answer: text, durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' })
@@ -84,7 +87,6 @@ const press = async (ui: any, label: string) => ui.press({ key: (await ui.findAl
 
 const rob = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } })
 const drawn = async (ui: any) => (await ui.findAll({ type: 'Markdown' })).map((one: any) => one.props.text).join('\n')
-const field = async (ui: any) => (await ui.findAll({ type: 'Input' }))[0]
 const chat = ($: any, text: string) => $.ui.mount({ plugin: 'needs-you', surface: 'desktop', component: 'AssistantMessage', props: { text } })
 
 describe('the box holds all of a question', () => {
@@ -192,40 +194,6 @@ describe('the version he can answer from stays', () => {
 })
 
 describe('typing', () => {
-  test('in the box sends what it is about, and stays when it was a question', async ($, on) => {
-    const { reply, judge, submitted, asked } = engine(on)
-    await reply($, FULL)
-    judge.says = '{"why": "It asks about it.", "dealt": []}'
-    const ui = await band($)
-    await ui.input({ key: (await field(ui)).props.key, text: ' What about Leo? ' })
-    expect(submitted).toEqual(['When should an injury close? Does that cover it?\n\nWhat about Leo?'])
-    expect(asked).toHaveLength(1)
-    const after = await band($)
-    expect(await drawn(after)).toContain('| Anna |')
-    expect(await field(after)).toBe(undefined)
-    await reply($, 'Leo is fine.')
-    expect(await field(await band($))).not.toBe(undefined)
-  })
-
-  test('in the box closes it when it was an answer', async ($, on) => {
-    const { reply, judge } = engine(on)
-    await reply($, FULL)
-    judge.says = '{"why": "It answers.", "dealt": [1]}'
-    const ui = await band($)
-    await ui.input({ key: (await field(ui)).props.key, text: 'Yes, but three weeks' })
-    expect(await drawn(await band($))).toBe('')
-    await press(await band($), 'Reopen')
-    expect(await drawn(await band($))).toContain('| Anna |')
-  })
-
-  test('nothing in the box sends nothing', async ($, on) => {
-    const { reply, submitted } = engine(on)
-    await reply($, FULL)
-    const ui = await band($)
-    await ui.input({ key: (await field(ui)).props.key, text: '  ' })
-    expect(submitted).toEqual([])
-  })
-
   for (const says of ['{"why": "", "dealt": []}', 'no idea']) {
     test(`about something else in the prompt box leaves it open when the model says ${says}`, async ($, on) => {
       const { reply, judge } = engine(on)
@@ -247,6 +215,55 @@ describe('typing', () => {
     const ui = await band($)
     expect(await drawn(ui)).toContain('| Anna |')
     expect(await words(ui)).not.toContain('1 of 2')
+  })
+})
+
+describe('a message typed while questions wait', () => {
+  test('tells Claude and the model which was in front of him, and leaves his words alone', async ($, on) => {
+    const { reply, submitted, notes, asked } = engine(on)
+    await reply($, FULL)
+    await reply($, COMMAND)
+    await press(await band($), 'Next')
+    asked.length = 0
+    await rob($, 'why?')
+    await reply($, 'Because.')
+    expect(submitted).toEqual(['why?'])
+    expect(notes[0]).toHaveLength(1)
+    expect(notes[0][0]).toContain('"Save the key"')
+    expect(asked[0].prompt).toContain('Request 2 was the one in front of them.')
+  })
+
+  test('says nothing when nothing is open or the box is folded', async ($, on) => {
+    const { reply, notes } = engine(on)
+    await rob($, 'hello')
+    await reply($, FULL)
+    await press(await band($), 'Hide')
+    await rob($, 'hello again')
+    expect(notes).toEqual([undefined, undefined])
+  })
+})
+
+describe('several questions', () => {
+  const PAIR = '**Needs you**\n- Ship it?\n  1. Yes (recommended)\n  2. No\n- Which day?\n  1. Monday (recommended)\n  2. Friday'
+
+  test('the last answer sends them all, with no button for it', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, PAIR)
+    expect(await labels(await band($))).toEqual(['Back', 'Next', 'Hide', 'Dismiss', 'Yes', 'No'])
+    await press(await band($), 'No')
+    expect(submitted).toEqual([])
+    expect(await labels(await band($))).toEqual(['Back', 'Next', 'Hide', 'Dismiss', 'Monday', 'Friday', 'Send 1 of 2'])
+    await press(await band($), 'Friday')
+    expect(submitted).toEqual(['Ship it?\nNo\n\nWhich day?\nFriday'])
+    expect(await labels(await band($))).toEqual([])
+  })
+
+  test('across two replies', async ($, on) => {
+    const { reply, submitted } = engine(on)
+    await reply($, FULL)
+    await reply($, PAIR)
+    for (const label of ['Yes, build it', 'Yes', 'Monday']) await press(await band($), label)
+    expect(submitted).toEqual(['When should an injury close? Does that cover it?\nYes, build it\n\nShip it?\nYes\n\nWhich day?\nMonday'])
   })
 })
 
